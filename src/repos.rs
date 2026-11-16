@@ -7,6 +7,34 @@ pub(crate) use crate::helper::reposconf::{
 
 use std::path::Path;
 
+/// Show repos.conf problems (unknown keys, entries without servers, missing
+/// mirrorlists) once per run on an interactive terminal. Until now they were
+/// only visible in `emerge --info`, so a typo like `sync-url` stayed silent.
+pub(crate) fn warn_once() {
+    use colored::Colorize;
+    use std::io::IsTerminal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if !std::io::stderr().is_terminal()
+        || !crate::helper::reposconf::feature_enabled("repos")
+        || !Path::new(REPOS_CONF).exists()
+    {
+        return;
+    }
+    let cfg = load_effective(crate::helper::reposconf::feature_enabled("localrepo"));
+    for w in &cfg.warnings {
+        // Shared priorities are a normal way to group repos (the tie is
+        // broken by declaration order); they stay visible in `--info`.
+        if w.contains("declaration order breaks the tie") {
+            continue;
+        }
+        eprintln!("{} repos.conf: {}", ">>> Warning:".yellow().bold(), w);
+    }
+}
+
 /// Print the repos.conf view for `emerge --info`.
 pub(crate) fn print_info(localrepo: bool) {
     let cfg = load_effective(localrepo);

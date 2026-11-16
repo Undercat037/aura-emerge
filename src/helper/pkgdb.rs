@@ -54,7 +54,7 @@ fn capture_log(alpm: &Alpm) {
         let m = msg.trim().to_string();
         if let Ok(mut g) = LOG_ERRS.lock()
             && !m.is_empty()
-            && g.len() < 6
+            && g.len() < 16
             && !g.contains(&m)
         {
             g.push(m);
@@ -77,6 +77,13 @@ fn key_problem(e: &io::Error) -> bool {
     s.contains("key missing")
         || s.contains("unknown trust")
         || (s.contains("key") && s.contains("is unknown"))
+        // A db/package signed with a key that is expired, revoked or only
+        // marginally trusted: a refreshed packaged keyring often fixes it.
+        || (s.contains("signature")
+            && (s.contains("is invalid")
+                || s.contains("marginal trust")
+                || s.contains("is expired")
+                || s.contains("is revoked")))
 }
 
 /// Populate every packaged keyring (see `keyring.rs`).
@@ -443,20 +450,100 @@ pub(crate) fn sync(force: bool, emit: &mut dyn FnMut(&str)) -> io::Result<()> {
         }
     }
 
-    std::thread::scope(|s| {
+    let (res, failed) = std::thread::scope(|s| {
         let (tx, rx) = mpsc::channel::<String>();
         let worker = s.spawn(move || {
             let mut alpm = open()?;
             sync_in_with(&mut alpm, force, &tx)
         });
         // Ends when the worker is done and its sender is dropped.
+        let mut failed: Vec<String> = Vec::new();
         for ev in rx {
+            let mut it = ev.split_whitespace();
+            if let (Some("sync"), Some(repo), Some("failed")) = (it.next(), it.next(), it.next()) {
+                failed.push(repo.to_string());
+            }
             emit(&ev);
         }
-        worker
+        let res = worker
             .join()
-            .unwrap_or_else(|_| Err(fail("sync: worker panicked")))
-    })
+            .unwrap_or_else(|_| Err(fail("sync: worker panicked")));
+        (res, failed)
+    });
+
+    // A dead / stale / slow mirror: try the repo's other mirrors one by one.
+    let net_fail = matches!(&res, Err(e) if !failed.is_empty() && mirror_problem(&e.to_string()));
+    if !net_fail {
+        return res;
+    }
+    let mut unresolved = false;
+    for repo in &failed {
+        if !failover_one(repo, force, emit) {
+            unresolved = true;
+        }
+    }
+    if unresolved { res } else { Ok(()) }
+}
+
+/// Max alternate mirrors tried per failed repository.
+const FAILOVER_MAX: usize = 6;
+
+/// Network-class failure (mirror down, timed out, 404 on a stale mirror) —
+/// not a signature, lock or disk problem, which another mirror cannot fix.
+fn mirror_problem(msg: &str) -> bool {
+    let s = msg.to_lowercase();
+    !s.contains("signature")
+        && (s.contains("failed to retrieve")
+            || s.contains("failed retrieving")
+            || s.contains("timed out")
+            || s.contains("could not resolve")
+            || s.contains("connection")
+            || s.contains("returned error"))
+}
+
+/// Retry one repository against its commented-out mirrors until one works.
+/// Events: `mirror <repo> failed|ok <url>`, then `sync <repo> updated`.
+fn failover_one(repo: &str, force: bool, emit: &mut dyn FnMut(&str)) -> bool {
+    let Ok(mut alpm) = open() else {
+        return false;
+    };
+    let arches: Vec<String> = alpm.architectures().iter().map(|s| s.to_string()).collect();
+    let (level, active) = {
+        let Some(db) = alpm.syncdbs().iter().find(|d| d.name() == repo) else {
+            return false;
+        };
+        let active: Vec<String> = db.servers().iter().map(|s| s.to_string()).collect();
+        (db.siglevel(), active)
+    };
+    let cands = super::reposconf::fallback_servers(repo, &active, &arches, FAILOVER_MAX);
+    for url in cands {
+        if alpm.unregister_all_syncdbs().is_err() {
+            return false;
+        }
+        {
+            let Ok(db) = alpm.register_syncdb_mut(repo, level) else {
+                return false;
+            };
+            if db.add_server(url.as_str()).is_err() {
+                emit(&format!("mirror {} failed {}", repo, url));
+                continue;
+            }
+        }
+        if alpm.trans_init(TransFlag::NONE).is_err() {
+            return false;
+        }
+        let r = alpm.syncdbs_mut().update(force);
+        let _ = alpm.trans_release();
+        match r {
+            Ok(_) => {
+                emit(&format!("mirror {} ok {}", repo, url));
+                emit(&format!("sync {} updated", repo));
+                return true;
+            }
+            Err(_) => emit(&format!("mirror {} failed {}", repo, url)),
+        }
+    }
+    false
 }
 
 /// If any repos.conf entry has `auto-sync = true`, refresh sync dbs before
@@ -518,6 +605,9 @@ pub(crate) fn sync_in_with(
         }
     });
 
+    // libalpm's own error lines (bad signature, timeout, HTTP status, …)
+    // are the only place the real reason shows up; keep them for the error.
+    capture_log(alpm);
     alpm.trans_init(TransFlag::NONE)
         .map_err(|e| fail(format!("db lock: {}", e)))?;
 
@@ -535,7 +625,7 @@ pub(crate) fn sync_in_with(
         .syncdbs_mut()
         .update(force)
         .map(|_| ())
-        .map_err(|e| fail(format!("sync: {}", e)));
+        .map_err(|e| fail(format!("sync: {}{}", e, log_suffix())));
     let _ = alpm.trans_release();
 
     // A db with no event counts as unchanged (failed if the update failed).
@@ -1821,5 +1911,17 @@ mod tests {
         install_files_in(&mut fx.handle(), &[file], SigLevel::NONE, opts, &mut |_| {}).unwrap();
         assert!(fx.installed("foo"));
         assert!(!fx.root.join("db/db.lck").exists());
+    }
+
+    #[test]
+    fn only_network_errors_trigger_failover() {
+        assert!(mirror_problem(
+            "sync: failed to retrieve some files (failed retrieving file 'x.db' from h : Connection timed out)"
+        ));
+        assert!(mirror_problem("The requested URL returned error: 404"));
+        assert!(!mirror_problem(
+            "sync: failed to retrieve some files (blackarch: signature from \"x\" is invalid)"
+        ));
+        assert!(!mirror_problem("db lock: unable to lock database"));
     }
 }

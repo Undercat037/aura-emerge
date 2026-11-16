@@ -33,6 +33,7 @@ mod rootops;
 mod runtime;
 mod sandbox;
 mod security;
+mod syncdiag;
 mod theme;
 mod world_set;
 
@@ -1364,11 +1365,23 @@ pub(crate) fn sync_dbs(force: bool) -> bool {
 
     // Helper reports `sync <repo> <updated|uptodate|failed>` as each db
     // finishes (completion order); the line position stays fixed.
+    // Mirror failover notes are printed after the table (the live table
+    // uses cursor moves, so nothing else may print while it is drawn).
+    let mut mirror_notes: Vec<(String, String, String)> = Vec::new();
     let mut show = |ev: &str| {
         let mut it = ev.split_whitespace();
-        let (Some("sync"), Some(repo), Some(state)) = (it.next(), it.next(), it.next()) else {
+        let (Some(kind), Some(repo), Some(state)) = (it.next(), it.next(), it.next()) else {
             return;
         };
+        if kind == "mirror" {
+            if let Some(url) = it.next() {
+                mirror_notes.push((repo.to_string(), state.to_string(), url.to_string()));
+            }
+            return;
+        }
+        if kind != "sync" {
+            return;
+        }
         let Some(i) = names.iter().position(|x| x == repo) else {
             return;
         };
@@ -1393,6 +1406,23 @@ pub(crate) fn sync_dbs(force: bool) -> bool {
             println!("{}", sync_line(name, st.as_deref()));
         }
     }
+    for (repo, state, url) in &mirror_notes {
+        if state == "ok" {
+            println!(
+                "{} {}: switched to mirror {}",
+                ">>>".t_yellow().bold(),
+                repo,
+                url
+            );
+        } else {
+            println!(
+                " {} {}: mirror {} failed, trying the next one",
+                "*".t_yellow().bold(),
+                repo,
+                url
+            );
+        }
+    }
     match res {
         Ok(()) => {
             SYNCED.store(true, Ordering::Relaxed);
@@ -1400,8 +1430,58 @@ pub(crate) fn sync_dbs(force: bool) -> bool {
             true
         }
         Err(e) => {
-            eprintln!("{} {}", ">>> Error:".t_red().bold(), e);
+            let failed: Vec<String> = names
+                .iter()
+                .zip(&states)
+                .filter(|(_, st)| st.as_deref() == Some("failed"))
+                .map(|(n, _)| n.clone())
+                .collect();
+            print_sync_failure(&e, &failed);
             false
+        }
+    }
+}
+
+/// How to skip a repository, depending on where it is defined: only
+/// `eselect.conf` is managed by `eselect repository`.
+fn skip_repo_hint(repo: &str) -> String {
+    const ESELECT_CONF: &str = "/etc/portage/repos.conf/eselect.conf";
+    if crate::helper::reposconf::feature_enabled("repos") {
+        let cfg = repos::load_effective(crate::helper::reposconf::feature_enabled("localrepo"));
+        if let Some(e) = cfg.entries.iter().find(|e| e.name == repo) {
+            if e.source == ESELECT_CONF {
+                return format!("eselect repository disable {}", repo);
+            }
+            if e.source.starts_with('/') {
+                return format!(
+                    "comment out the [{}] block in {} (line {}); eselect only manages eselect.conf",
+                    repo, e.source, e.line
+                );
+            }
+        }
+    }
+    format!("comment out the [{}] section in /etc/pacman.conf", repo)
+}
+
+/// `>>> Error:` plus libalpm's own lines, the cause and what to do about it.
+fn print_sync_failure(raw: &str, failed: &[String]) {
+    let d = syncdiag::diagnose(raw, failed, &skip_repo_hint);
+    eprintln!("{} {}", ">>> Error:".t_red().bold(), d.summary);
+    if !failed.is_empty() {
+        eprintln!(
+            " {} failed repositories: {}",
+            "*".t_red().bold(),
+            failed.join(", ").bold()
+        );
+    }
+    for line in &d.details {
+        eprintln!(" {} {}", "*".t_yellow().bold(), line);
+    }
+    for h in &d.hints {
+        eprintln!();
+        eprintln!(" {} {}", "*".t_yellow().bold(), h.title.bold());
+        for f in &h.fixes {
+            eprintln!("   {} {}", "-".dimmed(), f);
         }
     }
 }
@@ -2076,6 +2156,62 @@ fn upgrade_selected(cli: &Cli, targets: &[String]) -> anyhow::Result<()> {
 /// halves, where the source is known.
 
 /// Install packages named next to `-u @world` (repo / AUR / ABS).
+/// `emerge -C` on something the active profile asks for: Portage-style
+/// `!!!` warning (the unmerge still goes ahead after the countdown / --ask).
+fn warn_profile_unmerge(pkgs: &[String]) {
+    let system = crate::profile::system_names();
+    let listed = crate::profile::package_names();
+    let mut any = false;
+    for p in pkgs {
+        let bare = p.split('/').next_back().unwrap_or(p);
+        if system.contains(bare) {
+            eprintln!(
+                "{} '{}' is part of your system profile.",
+                "!!!".t_red().bold(),
+                bare
+            );
+            eprintln!(
+                "{} Unmerging it may be damaging to your system.",
+                "!!!".t_red().bold()
+            );
+            any = true;
+        } else if listed.contains(bare) {
+            eprintln!(
+                "{} '{}' is listed in your profile packages; the profile will want it back.",
+                "!!!".t_yellow().bold(),
+                bare
+            );
+            any = true;
+        }
+    }
+    if any {
+        eprintln!();
+    }
+}
+
+/// @system (profile `*pkg`) members that are not installed yet, exist in a
+/// sync db and are neither masked nor excluded. Pulled in by `-u @world`.
+fn missing_system_pkgs() -> Vec<String> {
+    let mut v: Vec<String> = crate::profile::system_names()
+        .into_iter()
+        .filter(|n| !crate::alpm_db::is_installed(n))
+        .filter(|n| !crate::profile::is_masked(n, None) && !runtime::is_excluded(n))
+        .filter(|n| {
+            let found = crate::alpm_db::find_sync(n).is_some();
+            if !found {
+                eprintln!(
+                    "{} @system: {} is not in any sync database, skipped",
+                    ">>> Warning:".t_yellow().bold(),
+                    n
+                );
+            }
+            found
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 fn install_targets_after_upgrade(cli: &Cli, targets: &[String]) -> bool {
     let mut abs_pkgs: Vec<String> = Vec::new();
     let mut aur_pkgs: Vec<String> = Vec::new();
@@ -4914,6 +5050,15 @@ fn run() -> anyhow::Result<()> {
             return upgrade_selected(&cli, &target_pkgs);
         }
 
+        // `-u @world` also pulls in @system: what is installed is upgraded by
+        // the normal -Su below (no newer version = skipped); what the profile
+        // lists but the system lacks is installed after the upgrade.
+        let system_missing: Vec<String> = if has_world && !has_system {
+            missing_system_pkgs()
+        } else {
+            Vec::new()
+        };
+
         maybe_news_banner();
 
         if !cli.pretend {
@@ -5008,7 +5153,7 @@ fn run() -> anyhow::Result<()> {
         let aur_plan = aur_upgrade_plan(cli.devel);
 
         // Nothing to do: no prompt, no auto-clean noise.
-        if official_upgrades.is_empty() && aur_plan.is_empty() {
+        if official_upgrades.is_empty() && aur_plan.is_empty() && system_missing.is_empty() {
             println!(">>> Nothing to merge; quitting.");
             if !cli.pretend {
                 clear_resume_state();
@@ -5043,6 +5188,14 @@ fn run() -> anyhow::Result<()> {
                 newv
             );
         }
+        for name in &system_missing {
+            println!(
+                "[{} {:<4}] {} (@system)",
+                "ebuild".t_green(),
+                "N".t_green().bold(),
+                name.t_green().bold()
+            );
+        }
         packages::print_aur_upgrade_blockers();
         println!();
         println!(
@@ -5050,6 +5203,12 @@ fn run() -> anyhow::Result<()> {
             "Total".bold(),
             official_upgrades.len() + aur_plan.len()
         );
+        if !system_missing.is_empty() {
+            println!(
+                "       {} package(s) to install from @system",
+                system_missing.len()
+            );
+        }
         println!();
 
         // Full -u uses one libalpm -Su transaction (versioned dep stacks
@@ -5277,11 +5436,44 @@ fn run() -> anyhow::Result<()> {
             install_targets_after_upgrade(&cli, &target_pkgs)
         };
 
+        // @system members the profile wants but the system lacks. Installed
+        // as dependencies-of-the-profile: never written to world.
+        let ok4 = if system_missing.is_empty() {
+            true
+        } else if cli.pretend {
+            println!(
+                "{} would also install from @system: {}",
+                ">>>".t_green().bold(),
+                system_missing.join(", ")
+            );
+            true
+        } else if !ok1 && !cli.keep_going {
+            eprintln!(
+                "{} skipping @system packages because the upgrade failed.",
+                ">>>".t_yellow().bold()
+            );
+            false
+        } else {
+            println!();
+            println!(
+                "{} Installing missing @system packages...",
+                ">>>".t_green().bold()
+            );
+            let mut show = |_ev: &str| {};
+            match rootops::install(&system_missing, true, &mut show) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("{} {}", ">>> Error:".t_red().bold(), e);
+                    false
+                }
+            }
+        };
+
         println!();
         println!("{} Auto-cleaning packages...", ">>>".t_green().bold());
 
         if !cli.pretend {
-            if ok1 && ok2 && ok3 && !runtime::any_failures() {
+            if ok1 && ok2 && ok3 && ok4 && !runtime::any_failures() {
                 clear_resume_state();
             } else if !save_failed_resume(&cli) {
                 eprintln!(
@@ -5645,6 +5837,7 @@ fn run() -> anyhow::Result<()> {
             all_selected.push(format!("={}-{}", shown, ver));
         }
         println!();
+        warn_profile_unmerge(&target_pkgs);
         println!("All selected packages: {}", all_selected.join(" "));
         println!();
         println!(
@@ -6131,6 +6324,12 @@ fn run() -> anyhow::Result<()> {
             }
         } else {
             let target_pkgs = rest_pkgs;
+            // A broken pacman.conf makes every lookup come back empty; say so
+            // instead of pretending the packages do not exist.
+            if let Some(err) = alpm_db::config_error() {
+                alpm_db::print_config_error(&err);
+                std::process::exit(1);
+            }
             let (official_infos, missing) = probe_official_split(&target_pkgs);
 
             if missing.is_empty() {

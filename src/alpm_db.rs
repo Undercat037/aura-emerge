@@ -35,13 +35,63 @@ pub(crate) struct AlpmPkg {
 /// disabled here so libalpm never opens `/etc/pacman.d/gnupg` as a
 /// non-root process (gpg: "unsafe ownership on homedir"). Real
 
+/// Why libalpm cannot be opened (broken `pacman.conf`, a missing `Include`
+/// file, …); `None` when it opens fine.
+pub(crate) fn config_error() -> Option<String> {
+    let conf = match PacmanConfig::new() {
+        Ok(c) => c,
+        Err(e) => return Some(format!("pacman.conf: {}", e)),
+    };
+    match alpm_with_conf(&conf) {
+        Ok(_) => None,
+        Err(e) => Some(format!("libalpm: {}", e)),
+    }
+}
+
+/// `>>> Error:` plus what to do about it. Also used when a query finds
+/// nothing only because the database could not be opened at all.
+pub(crate) fn print_config_error(msg: &str) {
+    use colored::Colorize;
+    // pacman-conf output is multi-line; show it on one line.
+    let msg = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    eprintln!(
+        "{} cannot read the package database configuration: {}",
+        ">>> Error:".red().bold(),
+        msg
+    );
+    for h in crate::syncdiag::config_hints(&msg) {
+        eprintln!(" {} {}", "-".dimmed(), h);
+    }
+}
+
+fn note_open_error(msg: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if !SHOWN.swap(true, Ordering::Relaxed) {
+        print_config_error(msg);
+    }
+}
+
 fn open() -> Option<Alpm> {
-    let conf = PacmanConfig::new().ok()?;
-    let mut alpm = alpm_with_conf(&conf).ok()?;
+    let conf = match PacmanConfig::new() {
+        Ok(c) => c,
+        Err(e) => {
+            note_open_error(&format!("pacman.conf: {}", e));
+            return None;
+        }
+    };
+    let mut alpm = match alpm_with_conf(&conf) {
+        Ok(a) => a,
+        Err(e) => {
+            note_open_error(&format!("libalpm: {}", e));
+            return None;
+        }
+    };
     // FEATURES="repos": same effective repo order as the root helper.
     if let Err(e) = crate::repos::apply_to_alpm(&mut alpm) {
         eprintln!("emerge: repos.conf: {}", e);
     }
+    crate::repos::warn_once();
     disable_user_sig_verify(&mut alpm);
     Some(alpm)
 }

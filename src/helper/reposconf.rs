@@ -354,14 +354,57 @@ fn parse_file(path: &Path) -> io::Result<(Vec<RepoEntry>, Vec<String>)> {
                     src, line_no, other
                 )),
             },
-            other => warnings.push(format!(
-                "{}:{}: unknown key '{}' (ignored)",
-                src, line_no, other
-            )),
+            other => {
+                let hint = match closest_key(other) {
+                    Some(k) => format!("; did you mean '{}'?", k),
+                    None => String::new(),
+                };
+                warnings.push(format!(
+                    "{}:{}: unknown key '{}' (ignored){}",
+                    src, line_no, other, hint
+                ));
+            }
         }
     }
     flush(&mut cur, &mut entries);
     Ok((entries, warnings))
+}
+
+/// Keys a `[repo]` block understands (canonical spelling).
+const KNOWN_KEYS: &[&str] = &[
+    "priority",
+    "sync-uri",
+    "include",
+    "verify-signature",
+    "location",
+    "auto-sync",
+    "sync-type",
+];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Nearest known key within two edits (`sync-url` -> `sync-uri`).
+fn closest_key(k: &str) -> Option<&'static str> {
+    let k = k.to_ascii_lowercase();
+    KNOWN_KEYS
+        .iter()
+        .map(|c| (edit_distance(&k, c), *c))
+        .filter(|(d, _)| *d <= 2)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -705,7 +748,7 @@ pub(crate) fn parse_siglevel(s: Option<&str>) -> SigLevel {
 ///
 /// After expansion the URL has no `$` left, so libalpm will not re-substitute
 /// a wrong arch for Arch-style servers.
-fn expand_server_url(url: &str, repo: &str, arches: &[String]) -> String {
+pub(crate) fn expand_server_url(url: &str, repo: &str, arches: &[String]) -> String {
     let arch = arches.first().map(String::as_str).unwrap_or("x86_64");
     let base = arch.trim_end_matches("_v4").trim_end_matches("_v3");
     let arch_for_dollar = if arch.ends_with("_v3") || arch.ends_with("_v4") {
@@ -717,6 +760,86 @@ fn expand_server_url(url: &str, repo: &str, arches: &[String]) -> String {
         .replace("$arch_v4", &format!("{base}_v4"))
         .replace("$arch", arch_for_dollar)
         .replace("$repo", repo)
+}
+
+/// Every `Server =` URL of a mirrorlist, **including commented-out ones**
+/// (`#Server = …`), in file order. Used only as a last-resort fallback.
+fn mirrors_incl_commented(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
+        let Some((k, v)) = split_kv(strip_comment(t).trim()) else {
+            continue;
+        };
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("server") && uri_ok(v) && !out.iter().any(|x| x == v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+/// `Include =` paths of `[repo]` in /etc/pacman.conf (no globs).
+fn pacman_conf_includes(repo: &str) -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string("/etc/pacman.conf") else {
+        return Vec::new();
+    };
+    let mut inside = false;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim();
+        if let Some(name) = section_name(line) {
+            inside = name == repo;
+            continue;
+        }
+        if inside
+            && let Some((k, v)) = split_kv(line)
+            && k.eq_ignore_ascii_case("include")
+            && !v.contains('*')
+        {
+            out.push(PathBuf::from(v.trim()));
+        }
+    }
+    out
+}
+
+/// Mirrors of `repo` that libalpm was **not** given (commented out in its
+/// mirrorlist), already expanded for `$repo` / `$arch`. `active` are the
+/// servers libalpm already tried. At most `max` entries.
+pub(crate) fn fallback_servers(
+    repo: &str,
+    active: &[String],
+    arches: &[String],
+    max: usize,
+) -> Vec<String> {
+    let files = if feature_enabled("repos")
+        && let Some(e) = load_effective(feature_enabled("localrepo"))
+            .entries
+            .into_iter()
+            .find(|e| e.name == repo)
+    {
+        e.includes
+    } else {
+        pacman_conf_includes(repo)
+    };
+    let norm = |u: &str| u.trim_end_matches('/').to_string();
+    let tried: Vec<String> = active.iter().map(|u| norm(u.as_str())).collect();
+    let mut out: Vec<String> = Vec::new();
+    for f in files {
+        for u in mirrors_incl_commented(&f) {
+            let x = expand_server_url(&u, repo, arches);
+            if !tried.contains(&norm(&x)) && !out.contains(&x) {
+                out.push(x);
+            }
+        }
+    }
+    // https mirrors first (stable sort keeps the file order within a scheme).
+    out.sort_by_key(|u| !u.starts_with("https://"));
+    out.truncate(max);
+    out
 }
 
 pub(crate) fn apply_to_alpm(alpm: &mut Alpm) -> io::Result<()> {
@@ -1006,5 +1129,32 @@ auto-sync = yes
         let cfg = load_from(&dir);
         assert!(cfg.warnings.iter().any(|w| w.contains("invalid section")));
         assert!(cfg.warnings.iter().any(|w| w.contains("bad sync-uri")));
+    }
+
+    #[test]
+    fn unknown_key_gets_a_suggestion() {
+        assert_eq!(closest_key("sync-url"), Some("sync-uri"));
+        assert_eq!(closest_key("SyncURI"), Some("sync-uri"));
+        assert_eq!(closest_key("priorty"), Some("priority"));
+        assert_eq!(closest_key("totally-different"), None);
+    }
+
+    #[test]
+    fn commented_mirrors_are_listed_in_order() {
+        let dir = tmp_dir();
+        let f = dir.join("mirrorlist");
+        fs::write(
+            &f,
+            "## Mirrors\nServer = https://a.example/$repo/os/$arch\n#Server = https://b.example/$repo\n# Server = https://c.example/x\n#not a server line\nServer = https://a.example/$repo/os/$arch\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mirrors_incl_commented(&f),
+            vec![
+                "https://a.example/$repo/os/$arch",
+                "https://b.example/$repo",
+                "https://c.example/x"
+            ]
+        );
     }
 }
