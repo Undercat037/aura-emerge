@@ -182,6 +182,168 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
     Err(combined)
 }
 
+// ── --autokeyring: repo signature errors during a build ─────────────────────
+
+static AUTOKEYRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The keyring refresh runs at most once per emerge run: a second package
+/// failing the same way means the refresh did not help, so don't loop.
+static KEYRING_REFRESHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once from the parsed command line (`--autokeyring`).
+pub(crate) fn set_autokeyring(on: bool) {
+    AUTOKEYRING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Repositories named by libalpm signature errors in a build log, e.g.
+/// `error: cachyos: signature from "CachyOS <admin@cachyos.org>" is invalid`.
+/// The wording is translated (`помилка: cachyos: підпис з "..." недійсний`),
+/// so this keys on the shape instead: `<level>: <repo>: ... "Name <mail@host>" ...`.
+pub(crate) fn repo_sig_failures(log: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in log.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_level), Some(repo), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let repo = repo.trim();
+        if repo.is_empty()
+            || !repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        {
+            continue;
+        }
+        let quoted = rest.contains('"')
+            || rest.contains('\u{ab}')
+            || rest.contains('\u{201e}')
+            || rest.contains('\u{201c}');
+        let has_uid = rest
+            .find('<')
+            .is_some_and(|a| rest[a..].contains('@') && rest[a..].contains('>'));
+        if quoted && has_uid && !out.iter().any(|r| r == repo) {
+            out.push(repo.to_string());
+        }
+    }
+    out
+}
+
+/// Which installed `*-keyring` packages to reinstall for the failing repos:
+/// those whose name is a prefix of a repo name (`cachyos-keyring` for
+/// `cachyos-extra-v3`), the distro keyrings for official repos; when
+/// nothing matches, all of them.
+pub(crate) fn pick_keyrings(repos: &[String], keyrings: &[String]) -> Vec<String> {
+    let official = repos.iter().any(|r| {
+        matches!(
+            r.as_str(),
+            "core" | "extra" | "multilib" | "community" | "system" | "world" | "galaxy" | "lib32"
+        )
+    });
+    let mut picked: Vec<String> = keyrings
+        .iter()
+        .filter(|k| {
+            let base = k.strip_suffix("-keyring").unwrap_or(k.as_str());
+            if base.is_empty() {
+                return false;
+            }
+            if official && matches!(base, "archlinux" | "artix") {
+                return true;
+            }
+            repos.iter().any(|r| {
+                r.to_ascii_lowercase()
+                    .starts_with(&base.to_ascii_lowercase())
+            })
+        })
+        .cloned()
+        .collect();
+    if picked.is_empty() {
+        picked = keyrings.to_vec();
+    }
+    picked.sort();
+    picked.dedup();
+    picked
+}
+
+/// `-Syy` and reinstall of the keyring packages (what
+/// `emerge @repo-keyrings --refresh` does by hand). False = could not refresh.
+fn refresh_repo_keyrings(repos: &[String]) -> bool {
+    eprintln!(
+        "{} Repository signature error ({}): refreshing databases and keyring packages (--autokeyring)",
+        ">>>".t_yellow().bold(),
+        repos.join(", ")
+    );
+    crate::progress::status_break();
+    let synced = crate::sync_dbs(true);
+    crate::progress::status_resume();
+    if !synced {
+        return false;
+    }
+    let mut installed: Vec<String> = crate::alpm_db::installed_names()
+        .into_iter()
+        .filter(|n| n.ends_with("-keyring") && crate::alpm_db::find_sync(n).is_some())
+        .collect();
+    installed.sort();
+    let kr = pick_keyrings(repos, &installed);
+    if kr.is_empty() {
+        eprintln!(
+            "{} no installed *-keyring package is available from the sync databases; retrying with refreshed databases only",
+            ">>> Warning:".t_yellow().bold()
+        );
+        return true;
+    }
+    println!(
+        "{} Reinstalling keyring package(s): {}",
+        ">>>".t_green().bold(),
+        kr.join(", ")
+    );
+    crate::progress::status_break();
+    let res = crate::rootops::install(&kr, false, &mut |_| {});
+    crate::progress::status_resume();
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{} {}", ">>> Error:".t_red().bold(), e);
+            false
+        }
+    }
+}
+
+/// A build failed with `log`. With `--autokeyring` and repo signature errors
+/// in it: refresh keyrings once per run, then run the build again via
+/// `rerun`. Anything else (or no flag) hands the original log back.
+fn keyring_retry(
+    log: &str,
+    pkgbase: &str,
+    rerun: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if !AUTOKEYRING.load(Ordering::Relaxed) {
+        return Err(log.to_string());
+    }
+    let repos = repo_sig_failures(log);
+    if repos.is_empty() {
+        return Err(log.to_string());
+    }
+    if KEYRING_REFRESHED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "{} keyrings were already refreshed in this run and '{}' still fails the signature check of: {}",
+            ">>> Warning:".t_yellow().bold(),
+            pkgbase,
+            repos.join(", ")
+        );
+        return Err(log.to_string());
+    }
+    if !refresh_repo_keyrings(&repos) {
+        return Err(log.to_string());
+    }
+    println!(
+        "{} Retrying build for '{}'...",
+        ">>>".t_green().bold(),
+        pkgbase
+    );
+    rerun()
+}
+
 // ── Explicit / dependency flag helpers ──────────────────────────────────────
 
 /// libalpm `--asexplicit` (AUR/ABS/--select). Best-effort if not installed.
@@ -3314,18 +3476,24 @@ fn build_with_sandbox(
         );
         let mut nobuild_args = makepkg_args.clone();
         nobuild_args.push("--nobuild");
-        let fetch_ok = run_build_cmd(
-            crate::sandbox::sandboxed_makepkg(
-                MAKEPKG_BIN,
-                build_dir,
-                &nobuild_args,
-                real_gnupg.as_deref(),
-                &extra_dest_dirs,
-                &sandbox_keys,
-                true,
-            ),
-            pkgbase,
-        )
+        let nobuild_run = || {
+            run_build_cmd(
+                crate::sandbox::sandboxed_makepkg(
+                    MAKEPKG_BIN,
+                    build_dir,
+                    &nobuild_args,
+                    real_gnupg.as_deref(),
+                    &extra_dest_dirs,
+                    &sandbox_keys,
+                    true,
+                ),
+                pkgbase,
+            )
+        };
+        let fetch_ok = match nobuild_run() {
+            Err(log) => keyring_retry(&log, pkgbase, nobuild_run),
+            ok => ok,
+        }
         .is_ok();
         if !fetch_ok {
             eprintln!(
@@ -3362,6 +3530,32 @@ fn build_with_sandbox(
             ),
             pkgbase,
         )
+    };
+
+    // --autokeyring: repo database signature errors (stale keyring) ->
+    // refresh keyrings once, then rebuild.
+    let build_ok = match build_ok {
+        Err(log) => keyring_retry(&log, pkgbase, || {
+            // Same mode as the failed run: with --unshare-net-build the
+            // build half stays offline (sources were fetched earlier).
+            let mut args = makepkg_args.clone();
+            if unshare_net_build {
+                args.push("--noextract");
+            }
+            run_build_cmd(
+                crate::sandbox::sandboxed_makepkg(
+                    MAKEPKG_BIN,
+                    build_dir,
+                    &args,
+                    real_gnupg.as_deref(),
+                    &extra_dest_dirs,
+                    &sandbox_keys,
+                    !unshare_net_build,
+                ),
+                pkgbase,
+            )
+        }),
+        ok => ok,
     };
 
     // On PGP failure, import keys cited in the log / .asc and retry once
@@ -6206,5 +6400,49 @@ mod abs_srcinfo_tests {
     #[test]
     fn without_a_version_nothing_is_incoming() {
         assert!(srcinfo_incoming("pkgname = x\n", "x").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod autokeyring_tests {
+    use super::*;
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn sig_failures_are_found_in_any_locale() {
+        let log = "==> Checking runtime dependencies...\n\
+            error: cachyos-extra-v3: signature from \"CachyOS <admin@cachyos.org>\" is invalid\n\
+            помилка: cachyos: підпис з \"CachyOS <admin@cachyos.org>\" недійсний\n\
+            помилка: cachyos: підпис з \"CachyOS <admin@cachyos.org>\" недійсний\n\
+            ==> ERROR: Could not resolve all dependencies.\n\
+              -> aura-emerge\n";
+        assert_eq!(repo_sig_failures(log), v(&["cachyos-extra-v3", "cachyos"]));
+    }
+
+    #[test]
+    fn unrelated_errors_are_not_signature_failures() {
+        assert!(
+            repo_sig_failures("error: failed retrieving file 'x' from mirror: 404\n").is_empty()
+        );
+        assert!(repo_sig_failures("==> ERROR: A failure occurred in build().\n").is_empty());
+        assert!(repo_sig_failures("").is_empty());
+    }
+
+    #[test]
+    fn keyrings_follow_the_failing_repos() {
+        let all = v(&["archlinux-keyring", "cachyos-keyring", "chaotic-keyring"]);
+        assert_eq!(
+            pick_keyrings(&v(&["cachyos-extra-v3", "cachyos"]), &all),
+            v(&["cachyos-keyring"])
+        );
+        assert_eq!(
+            pick_keyrings(&v(&["core", "chaotic-aur"]), &all),
+            v(&["archlinux-keyring", "chaotic-keyring"])
+        );
+        // nothing matches: refresh them all
+        assert_eq!(pick_keyrings(&v(&["blackarch"]), &all), all);
     }
 }

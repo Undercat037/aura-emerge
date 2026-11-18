@@ -674,6 +674,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--unshare-net-build` | No network during build()/check()/package() (the network stays on in `prepare()`) |
 | `--skippgp` | Skip PGP checks during ABS builds (`--skippgpcheck`) |
 | `--autopgp` | Auto-import missing PGP keys before an `--abs` build |
+| `--autokeyring` | On a repository signature error during a build: force-refresh the databases (`-Syy`), reinstall the installed `*-keyring` packages and retry the build once per run |
 | `--edit` | Edit the PKGBUILD in `$EDITOR` before building (requested package only); regenerates `.SRCINFO` after saving |
 | `--skip-srcinfo-regen` | With `--edit`: do not regenerate `.SRCINFO` |
 | `--pkgbuild-view` | Show/diff the PKGBUILD and confirm before building (requested package only; on refusal offers `$EDITOR`) |

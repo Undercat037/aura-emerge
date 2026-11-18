@@ -1,7 +1,7 @@
 BIN := target/release/aura-emerge
 VERSION := $(shell grep '^version' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
 
-.PHONY: build test install uninstall clean completions man git all deny deltainst
+.PHONY: build test install uninstall clean completions man git push all deny deltainst
 
 build:
 	cargo build --release
@@ -14,7 +14,7 @@ git:
 	git commit -m "v$(VERSION) update"
 
 push: git
-	git push --follow-tags
+	git push origin main --follow-tags
 
 uninstall:
 	sudo AE_SHIM_SRC=$(CURDIR)/misc bash misc/eselect-shim.sh remove

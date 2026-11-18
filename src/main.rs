@@ -469,6 +469,11 @@ struct Cli {
     #[arg(long = "autopgp")]
     autopgp: bool,
 
+    /// On a repo signature error during a build: force-refresh the databases,
+    /// reinstall the *-keyring packages and retry the build once
+    #[arg(long = "autokeyring")]
+    autokeyring: bool,
+
     /// Disable bwrap; plain unisolated makepkg. Also the explicit way
     /// past the confirmed unaudited-makepkg -si fallback (a PKGBUILD
     /// with unresolvable static dependencies refuses to build without it
@@ -822,6 +827,7 @@ fn print_help() {
         g("--skippgp"),
         g("--autopgp")
     );
+    println!("          [ {}             ]", g("--autokeyring"));
     println!(
         "          [ {}                 ] [ {}={}    | {}={}     ]",
         g("--repos"),
@@ -1013,7 +1019,7 @@ const COMP_OPTIONS: &str = "\
 -v --verbose -n --noreplace -u --update -D --deep -N --newuse -e --emptytree \
 -O --nodeps -B --buildpkg -f --fetchonly --outdistfiles --with-bdeps \
 --jobs --jobsr --jobsa --load-average --quiet-build --debug \
---aur --repos --abs --skippgp --autopgp --no-sandbox --unshare-net-build \
+--aur --repos --abs --skippgp --autopgp --autokeyring --no-sandbox --unshare-net-build \
 --edit --skip-srcinfo-regen --pkgbuild-view --usepkgbuild --usepkg \
 --aeforce --noaefile --with-optdeps --show-protected --err-install \
 --complete-graph --tree --columns --color --no-color";
@@ -2730,6 +2736,9 @@ fn build_resume_args(cli: &Cli, target_pkgs: &[String], has_world: bool) -> Vec<
     if cli.autopgp {
         args.push("--autopgp".to_string());
     }
+    if cli.autokeyring {
+        args.push("--autokeyring".to_string());
+    }
     if cli.edit {
         args.push("--edit".to_string());
     }
@@ -3363,6 +3372,8 @@ fn run() -> anyhow::Result<()> {
     }
     let effective_argv = config::build_argv(&argv, &cfg);
     let mut cli = Cli::parse_from(&effective_argv);
+    // Read from deep inside the build path (packages::keyring_retry).
+    packages::set_autokeyring(cli.autokeyring);
     if cli.nodeps && cli.onlydeps {
         eprintln!(">>> Error: -O/--nodeps and -o/--onlydeps exclude each other.");
         std::process::exit(1);

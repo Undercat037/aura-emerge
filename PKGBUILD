@@ -13,7 +13,7 @@ optdepends=('devtools: for --abs support (pkgctl repo clone)'
             'ae-eselect: full eselect (profile, repository, world, cache, db) instead of the profile-only shim')
 makedepends=('rust' 'cargo')
 conflicts=('portage' 'portage-git' 'eselect-git' 'aura-emerge')
-provides=('emerge' 'portageq' 'eselect')
+provides=('emerge' 'portageq' 'eselect' 'aura-emerge')
 install=aura-emerge.install
 backup=('etc/portage/world' 'etc/portage/ae-repos.conf' 'etc/portage/repos.conf/99example.conf')
 source=()

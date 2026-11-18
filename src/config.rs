@@ -696,6 +696,7 @@ static SPECS: &[FlagSpec] = &[
     // build / security
     sw("--skippgp", None),
     sw("--autopgp", None),
+    sw("--autokeyring", None),
     sw("--no-sandbox", None),
     sw("--unshare-net-build", None),
     sw("--edit", None),
