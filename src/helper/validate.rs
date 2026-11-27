@@ -207,6 +207,46 @@ pub(crate) fn atoms(list: &[String]) -> Result<Vec<Atom<'_>>, Reject> {
     list.iter().map(|s| atom(s)).collect()
 }
 
+/// One `UNMASK` / `package.unmask`-style atom: `[repo/]pattern`, with
+/// `*` globs allowed in both parts. Still no `-`/`.` heads, still ASCII
+/// only — looser than [`atom`] on purpose, because a unmask only
+/// widens what the user explicitly asked to install this run.
+pub(crate) fn unmask_atom(s: &str) -> Result<Atom<'_>, Reject> {
+    if s.is_empty() {
+        return Err(Reject::Empty);
+    }
+    if s.len() > MAX_ATOM_LEN {
+        return Err(Reject::TooLong);
+    }
+    let (repo, name) = match s.split_once('/') {
+        Some((r, n)) => (Some(r), n),
+        None => (None, s),
+    };
+    if name.is_empty() || repo == Some("") {
+        return Err(Reject::BadShape);
+    }
+    for part in repo.into_iter().chain(std::iter::once(name)) {
+        if part.starts_with('-') || part.starts_with('.') {
+            return Err(Reject::BadShape);
+        }
+        if !part.chars().all(|c| name_char(c) || c == '*') {
+            return Err(Reject::BadChar);
+        }
+    }
+    Ok(Atom { repo, name })
+}
+
+/// A whole list of unmask atoms, count-limited.
+pub(crate) fn unmask_atoms(list: &[String]) -> Result<Vec<Atom<'_>>, Reject> {
+    if list.is_empty() {
+        return Err(Reject::Empty);
+    }
+    if list.len() > MAX_BATCH {
+        return Err(Reject::TooMany);
+    }
+    list.iter().map(|s| unmask_atom(s)).collect()
+}
+
 /// Free-form line for world / resume.state / emerge.log.
 /// One physical line: no controls (\n, \t, ESC...), no bidi.
 pub(crate) fn line(s: &str) -> Result<&str, Reject> {
@@ -518,6 +558,41 @@ mod tests {
             atoms(&["ok".to_string(), "bad name".to_string()]),
             Err(Reject::BadChar)
         );
+    }
+
+    #[test]
+    fn unmask_atom_allows_globs_and_keeps_the_rest_strict() {
+        assert_eq!(
+            unmask_atom("extra/nano"),
+            Ok(Atom {
+                repo: Some("extra"),
+                name: "nano"
+            })
+        );
+        assert_eq!(
+            unmask_atom("*-bin"),
+            Ok(Atom {
+                repo: None,
+                name: "*-bin"
+            })
+        );
+        assert_eq!(
+            unmask_atom("aur/foo-*"),
+            Ok(Atom {
+                repo: Some("aur"),
+                name: "foo-*"
+            })
+        );
+        // Everything the plain atom rejects stays rejected.
+        assert_eq!(unmask_atom(""), Err(Reject::Empty));
+        assert_eq!(unmask_atom("--noconfirm"), Err(Reject::BadShape));
+        assert_eq!(unmask_atom(".hidden"), Err(Reject::BadShape));
+        assert_eq!(unmask_atom("extra/"), Err(Reject::BadShape));
+        assert_eq!(unmask_atom("a/b/c"), Err(Reject::BadChar));
+        assert_eq!(unmask_atom("nano;rm"), Err(Reject::BadChar));
+        assert_eq!(unmask_atom("n\u{0430}no*"), Err(Reject::BadChar)); // cyrillic 'а'
+        assert_eq!(unmask_atom("/nano"), Err(Reject::BadShape));
+        assert_eq!(unmask_atoms(&[]), Err(Reject::Empty));
     }
 
     #[test]

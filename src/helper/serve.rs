@@ -10,6 +10,7 @@ use std::os::unix::io::AsRawFd;
 use super::fsio;
 use super::localrepo;
 use super::pkgdb;
+use super::pkgmask;
 use super::proto::{self, ProtoError, Request, Response};
 use super::validate::{self, FileOpts, LocalRepo, RemoveMode, Target};
 
@@ -78,6 +79,10 @@ pub(crate) trait Backend {
     }
     fn set_reason(&mut self, _explicit: bool, _names: &[String]) -> io::Result<()> {
         unsupported()
+    }
+    /// Session-scoped one-time `UNMASK` atoms (frontend env var).
+    fn set_unmask(&mut self, _atoms: &[String]) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -158,6 +163,11 @@ impl Backend for Real {
     ) -> io::Result<()> {
         pkgdb::remove(mode, names, emit)
     }
+
+    fn set_unmask(&mut self, atoms: &[String]) -> io::Result<()> {
+        pkgmask::set_onetime(atoms);
+        Ok(())
+    }
 }
 
 fn dispatch<B: Backend, W: Write>(be: &mut B, req: &Request, out: &mut W) -> io::Result<()> {
@@ -195,6 +205,7 @@ fn dispatch<B: Backend, W: Write>(be: &mut B, req: &Request, out: &mut W) -> io:
             let _ = proto::write_response(out, &Response::Event(t.to_string()));
         }),
         Request::SetReason { explicit, names } => be.set_reason(*explicit, names),
+        Request::Unmask { atoms } => be.set_unmask(atoms),
         Request::CopyOut {
             uid,
             gid,
@@ -318,10 +329,18 @@ mod tests {
         installed: Vec<Vec<String>>,
         files: Vec<(FileOpts, Vec<String>)>,
         repos: Vec<(LocalRepo, Vec<String>)>,
+        unmasked: Vec<Vec<String>>,
         fail: bool,
     }
 
     impl Backend for Mock {
+        fn set_unmask(&mut self, atoms: &[String]) -> io::Result<()> {
+            if self.fail {
+                return Err(io::Error::new(ErrorKind::Other, "boom"));
+            }
+            self.unmasked.push(atoms.to_vec());
+            Ok(())
+        }
         fn append(&mut self, target: Target, line: &str) -> io::Result<()> {
             if self.fail {
                 return Err(io::Error::new(ErrorKind::Other, "boom"));
@@ -516,6 +535,24 @@ mod tests {
                 (RemoveMode::Unmerge, vec!["b".to_string(), "c".to_string()]),
                 (RemoveMode::Prune, vec!["d".to_string()]),
             ]
+        );
+    }
+
+    #[test]
+    fn unmask_reaches_backend_and_stays_strict() {
+        let mut be = Mock::default();
+        let (res, out) = run(
+            "CMD unmask\nARG extra/nano\nARG *-bin\nEND\nCMD unmask\nARG bad name\nEND\nCMD ping\nEND\n",
+            &mut be,
+        );
+        assert!(res.is_ok());
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "OK");
+        assert!(lines[1].starts_with("ERR "));
+        assert_eq!(lines[2], "OK");
+        assert_eq!(
+            be.unmasked,
+            vec![vec!["extra/nano".to_string(), "*-bin".to_string()]]
         );
     }
 

@@ -289,6 +289,15 @@ impl Client {
         };
         self.request(&req, &mut |_| {})
     }
+
+    /// One-time `UNMASK` atoms (the frontend's env variable), applied to
+    /// every mask gate of this helper session. Nothing is stored on disk.
+    pub(crate) fn set_unmask(&mut self, atoms: &[String]) -> Result<(), ClientError> {
+        let req = Request::Unmask {
+            atoms: atoms.to_vec(),
+        };
+        self.request(&req, &mut |_| {})
+    }
 }
 
 impl Drop for Client {

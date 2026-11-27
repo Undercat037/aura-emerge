@@ -27,7 +27,9 @@ pub(crate) fn with_helper<T>(
         crate::progress::status_break();
         let started = Client::start();
         crate::progress::status_resume();
-        *slot = Some(started?);
+        let mut c = started?;
+        push_session_opts(&mut c)?;
+        *slot = Some(c);
     }
     let r = match slot.as_mut() {
         Some(c) => f(c),
@@ -49,8 +51,27 @@ pub(crate) fn with_helper<T>(
 /// before `privdrop::become_user`; the helper keeps its root, the
 /// frontend does not.
 pub(crate) fn preopen_as_root() -> Result<(), ClientError> {
-    let c = Client::start_direct()?;
+    let mut c = Client::start_direct()?;
+    push_session_opts(&mut c)?;
     *HELPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    Ok(())
+}
+
+/// Session-scoped options pushed once per fresh helper: the one-time
+/// `UNMASK` atoms (frontend env variable), so the helper's mask gate
+/// sees the same exceptions the frontend does. Errors here surface
+/// like any other helper failure; the next call starts a fresh helper.
+fn push_session_opts(c: &mut Client) -> Result<(), ClientError> {
+    let atoms: Vec<String> = crate::mask::env_unmask_entries()
+        .iter()
+        .map(|(repo, pattern)| match repo {
+            Some(r) => format!("{}/{}", r, pattern),
+            None => pattern.clone(),
+        })
+        .collect();
+    if !atoms.is_empty() {
+        c.set_unmask(&atoms)?;
+    }
     Ok(())
 }
 

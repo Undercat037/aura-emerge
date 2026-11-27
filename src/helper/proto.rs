@@ -128,6 +128,13 @@ pub(crate) enum Request {
         explicit: bool,
         names: Vec<String>,
     },
+    /// Session-scoped one-time `UNMASK` atoms (the frontend's env
+    /// variable): `package.unmask`-style `[repo/]pattern` globs that let
+    /// `refuse_masked` pass masked targets for this helper session only.
+    /// Nothing is persisted.
+    Unmask {
+        atoms: Vec<String>,
+    },
     /// One line appended to a whitelisted file.
     Append {
         target: Target,
@@ -194,6 +201,7 @@ impl Request {
                 if *explicit { "asexplicit" } else { "asdeps" },
                 names.clone(),
             ),
+            Request::Unmask { atoms } => ("unmask", atoms.clone()),
             Request::CopyOut {
                 uid,
                 gid,
@@ -308,6 +316,10 @@ impl Request {
                     explicit: verb == "asexplicit",
                     names: args,
                 })
+            }
+            "unmask" => {
+                validate::unmask_atoms(&args)?;
+                Ok(Request::Unmask { atoms: args })
             }
             "copyout" => {
                 if args.len() < 4 {

@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const MASK_FILE: &str = "/etc/portage/package.mask";
 pub(crate) const UNMASK_FILE: &str = "/etc/portage/package.unmask";
@@ -158,6 +159,51 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
+// ── one-time UNMASK (helper session state) ─────────────────────────────────
+
+/// One-time `UNMASK` atoms for this helper session. The frontend reads
+/// the `UNMASK` environment variable once and forwards it right after
+/// the handshake; nothing is persisted, so the next helper session
+/// starts clean again.
+static ONETIME_UNMASK: Mutex<Vec<(Option<String>, String)>> = Mutex::new(Vec::new());
+
+/// Replaces the session's one-time unmask atoms. Entries are validated
+/// with the same rules the protocol used on the way in; anything odd is
+/// skipped, never "fixed up".
+pub(crate) fn set_onetime(atoms: &[String]) {
+    let mut list = ONETIME_UNMASK.lock().unwrap_or_else(|e| e.into_inner());
+    list.clear();
+    for a in atoms {
+        if let Ok(atom) = super::validate::unmask_atom(a) {
+            list.push((atom.repo.map(str::to_string), atom.name.to_string()));
+        }
+    }
+}
+
+/// True if a session unmask atom matches. Mirrors `MaskList::find`:
+/// repo-prefixed atoms fire only for that repo; bare atoms for any.
+fn onetime_hits(name: &str, repo: Option<&str>) -> bool {
+    let list = ONETIME_UNMASK.lock().unwrap_or_else(|e| e.into_inner());
+    let bare = name.split('/').next_back().unwrap_or(name);
+    list.iter().any(|(want, pattern)| {
+        let repo_ok = match (want, repo) {
+            (None, _) => true,
+            (Some(w), Some(h)) => w == h,
+            (Some(_), None) => false,
+        };
+        repo_ok && glob_match(pattern, bare)
+    })
+}
+
+/// Test-only view of the session list.
+#[cfg(test)]
+fn onetime_for_test() -> Vec<(Option<String>, String)> {
+    ONETIME_UNMASK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Reject any target that is masked and not unmasked.
 /// Call before queuing a transaction.
 pub(crate) fn refuse_masked(targets: &[(Option<&str>, &str)]) -> io::Result<()> {
@@ -166,6 +212,10 @@ pub(crate) fn refuse_masked(targets: &[(Option<&str>, &str)]) -> io::Result<()> 
     let mut blocked = Vec::new();
     for &(repo, name) in targets {
         if unmasks.find(name, repo).is_some() || unmasks.find(name, None).is_some() {
+            continue;
+        }
+        // One-time UNMASK from the frontend: same exceptions, this run only.
+        if onetime_hits(name, repo) || onetime_hits(name, None) {
             continue;
         }
         if let Some(entry) = masks.find(name, repo) {
@@ -229,5 +279,27 @@ mod tests {
         // refuse_masked loads MASK_FILE, not tmp -- just exercise glob via load_from above.
         let _ = err;
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn onetime_unmask_parses_and_replaces() {
+        set_onetime(&[
+            "extra/nano".to_string(),
+            "*-bin".to_string(),
+            "aur/foo-*".to_string(),
+        ]);
+        assert_eq!(onetime_for_test().len(), 3);
+        assert_eq!(
+            onetime_for_test()[0],
+            (Some("extra".to_string()), "nano".to_string())
+        );
+        // Invalid entries are skipped, the rest still lands.
+        set_onetime(&["=extra/foo".to_string(), "ok".to_string(), "bad name".to_string()]);
+        assert_eq!(
+            onetime_for_test(),
+            vec![(None, "ok".to_string())]
+        );
+        set_onetime(&[]);
+        assert!(onetime_for_test().is_empty());
     }
 }

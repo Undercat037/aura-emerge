@@ -93,6 +93,64 @@ pub(crate) fn is_unmasked(name: &str, repo: Option<&str>) -> bool {
     unmasks().find(name, repo).is_some()
 }
 
+// ── one-time UNMASK (environment variable) ──────────────────────────────────
+
+/// `UNMASK="artix-mirrorlist aur/foo *-bin" emerge …` — one-time unmask
+/// for a single run: the same atom syntax as `package.unmask` entries
+/// (optional repo prefix, `*` glob, no version operators), read from the
+/// environment once per process. Nothing is written to disk; it only
+/// widens this run's mask decisions and is forwarded to the root helper
+/// so its `refuse_masked` gate sees the same exceptions.
+static ENV_UNMASK: OnceLock<Vec<(Option<String>, String)>> = OnceLock::new();
+
+/// Pure parser behind [`env_unmask_entries`]: whitespace-separated
+/// `package.unmask`-style atoms; unusable ones are reported and skipped.
+fn parse_env_unmask(raw: &str) -> Vec<(Option<String>, String)> {
+    let mut out = Vec::new();
+    for atom in raw.split_whitespace() {
+        match split_repo_atom(atom) {
+            Ok((repo, pattern)) if valid_pattern(&pattern) => out.push((repo, pattern)),
+            _ => {
+                eprintln!(
+                    "{} UNMASK: unusable atom '{}' (skipped - package.unmask syntax: [repo/]pattern, `*` glob, no version operators)",
+                    ">>> Warning:".t_yellow().bold(),
+                    atom
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Parsed `UNMASK` environment atoms, read once per process.
+pub(crate) fn env_unmask_entries() -> &'static Vec<(Option<String>, String)> {
+    ENV_UNMASK.get_or_init(|| match std::env::var("UNMASK") {
+        Ok(raw) => parse_env_unmask(&raw),
+        Err(_) => Vec::new(),
+    })
+}
+
+/// Pure matcher behind [`env_unmask_matches`]: mirrors `MaskList::find`
+/// (a repo-prefixed entry only fires for that repo; a bare entry fires
+/// for any repo, and is also checked repo-less by the callers).
+fn unmask_hit(entries: &[(Option<String>, String)], name: &str, repo: Option<&str>) -> bool {
+    let bare = name.split('/').next_back().unwrap_or(name);
+    entries.iter().any(|(want_repo, pattern)| {
+        let repo_ok = match (want_repo, repo) {
+            (None, _) => true,
+            (Some(w), Some(h)) => w == h,
+            (Some(_), None) => false,
+        };
+        repo_ok && glob_match(pattern, bare)
+    })
+}
+
+/// True if the one-time `UNMASK` variable matches this package. Same
+/// double lookup as `package.unmask` (repo-pinned and bare entries).
+pub(crate) fn env_unmask_matches(name: &str, repo: Option<&str>) -> bool {
+    unmask_hit(env_unmask_entries(), name, repo)
+}
+
 fn load_list(root_path: &str, kind: &str) -> MaskList {
     let root = PathBuf::from(root_path);
 
@@ -326,6 +384,12 @@ pub(crate) fn report_blocked(blocked: &[(String, Option<&MaskEntry>)]) {
         MASK_FILE,
         UNMASK_FILE
     );
+    eprintln!(
+        "{} For a one-time exception: {} ({} syntax).",
+        " *".t_yellow().bold(),
+        "UNMASK=\"atom\" emerge …".t_cyan(),
+        "package.unmask".dimmed()
+    );
 }
 
 /// Plan-wide gate: every package in the resolved transaction (targets
@@ -456,12 +520,51 @@ mod tests {
         assert_eq!(atom_repo("nano"), ("nano".to_string(), None));
         assert_eq!(atom_repo("@world"), ("@world".to_string(), None));
     }
+
+    #[test]
+    fn env_unmask_parses_like_package_unmask() {
+        // The env var carries no comments: every word is an atom.
+        let got = parse_env_unmask("artix-mirrorlist aur/foo *-bin");
+        assert_eq!(
+            got,
+            vec![
+                (None, "artix-mirrorlist".to_string()),
+                (Some("aur".to_string()), "foo".to_string()),
+                (None, "*-bin".to_string()),
+            ]
+        );
+        // Version-scoped and junk atoms are dropped loudly (stderr),
+        // everything usable still parses.
+        let got = parse_env_unmask("=extra/foo-1.2 ok_pkg");
+        assert_eq!(got, vec![(None, "ok_pkg".to_string())]);
+        assert!(parse_env_unmask("   ").is_empty());
+    }
+
+    #[test]
+    fn env_unmask_hit_mirrors_masklist_find() {
+        let entries = parse_env_unmask("artix-mirrorlist aur/foo extra/nano");
+        assert!(unmask_hit(&entries, "artix-mirrorlist", None));
+        assert!(unmask_hit(&entries, "artix-mirrorlist", Some("extra")));
+        assert!(unmask_hit(&entries, "aur/foo", Some("aur")));
+        // A repo-prefixed entry (`aur/foo`, `extra/nano`) never fires
+        // for a different repo or without one; bare entries fire for
+        // any repo (the callers also try the bare lookup, as with
+        // `package.unmask`).
+        assert!(!unmask_hit(&entries, "foo", Some("extra")));
+        assert!(!unmask_hit(&entries, "foo", None));
+        assert!(unmask_hit(&entries, "nano", Some("extra")));
+        assert!(!unmask_hit(&entries, "nano", Some("aur")));
+        assert!(!unmask_hit(&entries, "other", None));
+    }
 }
 
 /// User `package.mask` **or** active profile `package.mask`, unless
-/// matched by `package.unmask`.
+/// matched by `package.unmask` or the one-time `UNMASK` variable.
 pub(crate) fn is_blocked(name: &str, repo: Option<&str>) -> bool {
     if is_unmasked(name, repo) || is_unmasked(name, None) {
+        return false;
+    }
+    if env_unmask_matches(name, repo) || env_unmask_matches(name, None) {
         return false;
     }
     if find(name, repo).is_some() {

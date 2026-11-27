@@ -10,7 +10,35 @@ use std::process::{Command, Stdio};
 
 use crate::*;
 
-// ── Package info ──────────────────────────────────────────────────────────────
+// ── Known build noise ─────────────────────────────────────────────────────
+
+/// Upstream fakeroot prints this on EINTR while talking to its daemon.
+/// Harmless: the package builds, exit code is what counts. stderr is
+/// never filtered — the line passes through as-is; AE only recognizes
+/// it and explains it, once per run, when the output was actually
+/// shown to the user (failure dump or live+logging reprint).
+pub(crate) const FAKEROOT_NOISE: &str = "libfakeroot internal error: payload not recognized!";
+
+static FAKEROOT_NOISE_NOTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// One-time note for [`FAKEROOT_NOISE`] if `log` contains it. No-op
+/// otherwise; never suppresses or rewrites anything.
+pub(crate) fn note_fakeroot_noise(log: &str) {
+    if !log.contains(FAKEROOT_NOISE) {
+        return;
+    }
+    if FAKEROOT_NOISE_NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "{} '{}' is known-harmless upstream fakeroot noise (EINTR talking to its daemon); the build is not affected and stderr stays unfiltered.",
+        ">>> Note:".t_yellow().bold(),
+        FAKEROOT_NOISE
+    );
+}
+
+// ── Package info ──────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PkgInfo {
@@ -144,6 +172,7 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
             if !combined.ends_with('\n') {
                 println!();
             }
+            note_fakeroot_noise(&combined);
         }
         return Ok(());
     }
@@ -159,6 +188,7 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
         if !combined.ends_with('\n') {
             eprintln!();
         }
+        note_fakeroot_noise(&combined);
     }
     // OOM-killer: SIGKILL, or 137 from a shell wrapper.
     let code = status.code().or_else(|| status.signal().map(|g| 128 + g));
@@ -2224,8 +2254,11 @@ fn resolve_and_build_aur(
     }
 
     // Checked here, not just at the command line, so recursive AUR
-    // deps can't smuggle a masked package in either.
-    if let Some(entry) = crate::mask::find(pkg, Some("aur")) {
+    // deps can't smuggle a masked package in either. A one-time UNMASK
+    // entry releases it for this run.
+    if !crate::mask::env_unmask_matches(pkg, Some("aur"))
+        && let Some(entry) = crate::mask::find(pkg, Some("aur"))
+    {
         eprintln!(
             "{} '{}' is masked by {}{}",
             ">>> Error:".t_red().bold(),
@@ -3041,7 +3074,9 @@ pub(crate) fn aur_upgrade_plan(devel: bool) -> Vec<(String, String, String)> {
             held.push(format!("{} (--exclude)", name));
             return false;
         }
-        if let Some(entry) = crate::mask::find(name, Some("aur")) {
+        if !crate::mask::env_unmask_matches(name, Some("aur"))
+            && let Some(entry) = crate::mask::find(name, Some("aur"))
+        {
             held.push(format!("{} (masked by {})", name, entry.describe()));
             return false;
         }
@@ -4347,7 +4382,9 @@ fn abs_install_inner(
                 eprintln!(">>> Error: invalid package name '{}' - skipping", bare);
                 return None;
             }
-            if let Some(entry) = crate::mask::find(bare, Some("abs")) {
+            if !crate::mask::env_unmask_matches(bare, Some("abs"))
+                && let Some(entry) = crate::mask::find(bare, Some("abs"))
+            {
                 eprintln!(
                     "{} '{}' is masked by {}",
                     ">>> Error:".t_red().bold(),
@@ -4799,7 +4836,9 @@ pub(crate) fn source_builds_parallel(
                 eprintln!(">>> Error: invalid package name '{}' - skipping", bare);
                 return None;
             }
-            if let Some(entry) = crate::mask::find(bare, Some("abs")) {
+            if !crate::mask::env_unmask_matches(bare, Some("abs"))
+                && let Some(entry) = crate::mask::find(bare, Some("abs"))
+            {
                 eprintln!(
                     "{} '{}' is masked by {}",
                     ">>> Error:".t_red().bold(),

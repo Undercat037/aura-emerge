@@ -292,6 +292,7 @@ EXAMPLES
                                      Mixed sources and sets, parallel jobs
     emerge -pt pkg --deep --keep-going  Dependency tree, full depth
     emerge -s abs/nano              Search ABS only
+    emerge -s cachyos-v3/nano       Search one repo, cut the rest off
     emerge -cp --show-protected     Preview orphans, list the protected ones
     emerge -C linux-zen             Remove a package (5s countdown)
     emerge @preserved-rebuild -a    Reinstall missing declared dependencies
@@ -323,7 +324,8 @@ FILES
                                             build-env overrides (CFLAGS, MAKEFLAGS, ...);
                                             system path only (no per-user file)
     /etc/portage/package.mask               Never-install list (file, or a directory of files)
-    /etc/portage/package.unmask             Exceptions to package.mask (and profile masks)
+    /etc/portage/package.unmask             Exceptions to package.mask (and profile masks);
+                                            one-time via UNMASK='atom' emerge …
     /etc/portage/package.protect            Never-remove list (-C/-c/--prune/conflicts)
     /etc/portage/package.freeze             Never-upgrade list (-u; EMERGE_FREEZE in make.conf)
     /etc/portage/make.profile               Symlink to active profile (packages, package.mask)
@@ -1011,7 +1013,7 @@ const COMP_ACTIONS: &str = "\
 -s --search --sync --refresh -c --depclean -C --unmerge --prune \
 --info --list-sets --list-profiles --set-profile --pkginfo --scan \
 --check-devel --resume --undo --regen --regen-world --regen-sets \
---aelist --aeclean --localrepo-clean --install-pkgarchive";
+--aelist --aeclean --localrepo-clean";
 
 /// Option flags: modifiers. Shown alone when an Action is already typed.
 const COMP_OPTIONS: &str = "\
@@ -2162,8 +2164,9 @@ fn upgrade_selected(cli: &Cli, targets: &[String]) -> anyhow::Result<()> {
 /// halves, where the source is known.
 
 /// Install packages named next to `-u @world` (repo / AUR / ABS).
-/// `emerge -C` on something the active profile asks for: Portage-style
-/// `!!!` warning (the unmerge still goes ahead after the countdown / --ask).
+/// `emerge -C` / `emerge -c atom…` / `--prune` on something the active
+/// profile asks for: Portage-style `!!!` warning (the unmerge still
+/// goes ahead after the countdown / --ask).
 fn warn_profile_unmerge(pkgs: &[String]) {
     let system = crate::profile::system_names();
     let listed = crate::profile::package_names();
@@ -2298,7 +2301,8 @@ fn upgrade_ignores() -> Vec<String> {
         let pins = world_set::world_origin_pins();
         let repos = world_set::get_pkg_repos_batch(&installed);
         for name in installed {
-            if mask::find(&name, None).is_some() {
+            // One-time UNMASK releases the hold for this run.
+            if mask::find(&name, None).is_some() && !mask::env_unmask_matches(&name, None) {
                 names.push(name);
                 continue;
             }
@@ -2324,7 +2328,9 @@ fn upgrade_ignores() -> Vec<String> {
                 if repo == "aur" || repo == "abs" || repo == "local" {
                     continue;
                 }
-                if mask::find(&name, Some(repo.as_str())).is_some() {
+                if mask::find(&name, Some(repo.as_str())).is_some()
+                    && !mask::env_unmask_matches(&name, Some(repo.as_str()))
+                {
                     names.push(name);
                 }
             }
@@ -4012,7 +4018,8 @@ fn run() -> anyhow::Result<()> {
         // Prefix routing for search terms:
         //   aur/nano              → AUR only, term "nano"
         //   abs/nano              → ABS catalog (core/extra/multilib)
-        //   cachyos-core-v3/nano  → repos, prefer that repo, term "nano"
+        //   cachyos-core-v3/nano  → ONLY that repo, term "nano" (the rest
+        //                           is cut off, Portage-style repo pin)
         //   nano                  → repos then AUR (unless --aur/--abs/--repos)
         //
         // For multi-atom / @set search, prefixes are per-package: a single
@@ -4297,8 +4304,17 @@ fn run() -> anyhow::Result<()> {
 
         if cli.searchdesc {
             if !only_aur {
-                let mut sync = crate::alpm_db::search_sync(&term, true, cli.search_all);
+                // A repo pin also needs every repo's rows so the filter
+                // below cannot be fooled by the one-row-per-name dedup.
+                let mut sync = crate::alpm_db::search_sync(
+                    &term,
+                    true,
+                    cli.search_all || preferred_repo.is_some(),
+                );
                 rank_sync(&mut sync);
+                if let Some(pref) = &preferred_repo {
+                    sync.retain(|p| &p.repo == pref);
+                }
                 found_n += sync.len();
                 print_sync_search_results(&sync, verbose);
             }
@@ -4333,7 +4349,10 @@ fn run() -> anyhow::Result<()> {
             let term_c = term.clone();
             let do_aur = !skip_aur;
             let by_desc = false;
-            let search_all = cli.search_all;
+            // With a repo pin, keep every repo's row so the pin filter
+            // below sees the pinned repo even when another repo won the
+            // one-row-per-name dedup.
+            let search_all = cli.search_all || preferred_repo.is_some();
             let aur_handle =
                 do_aur.then(|| std::thread::spawn(move || aur::rpc_search(&term_c, by_desc)));
 
@@ -4345,6 +4364,10 @@ fn run() -> anyhow::Result<()> {
                         sync.push(p);
                     }
                 }
+            }
+            // `repo/name` cuts off the rest: only hits from that repo stay.
+            if let Some(pref) = &preferred_repo {
+                sync.retain(|p| &p.repo == pref);
             }
             found_n += sync.len();
             print_sync_search_results(&sync, verbose);
@@ -4539,6 +4562,7 @@ fn run() -> anyhow::Result<()> {
         println!();
         println!("Total: {} package(s) to prune", to_remove.len());
         println!();
+        warn_profile_unmerge(&to_remove);
         if cli.pretend {
             return Ok(());
         }
@@ -5611,6 +5635,9 @@ fn run() -> anyhow::Result<()> {
                 println!(" {}", format!("{}-{}", n, ver).t_yellow());
             }
             println!();
+            // Portage emits the same `!!!` profile/system-set warning for
+            // `emerge -c atom…` as it does for `-C`.
+            warn_profile_unmerge(&to_remove);
 
             if cli.pretend {
                 return Ok(());
