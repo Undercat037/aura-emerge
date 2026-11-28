@@ -58,18 +58,38 @@ impl Client {
 
     /// Already root (frontend started via sudo/doas/su, about to drop
     /// privileges): run the helper directly, no sudo, no second prompt.
-    pub(crate) fn start_direct() -> Result<Client, ClientError> {
-        Self::spawn(EXPECTED_EXE, &["--ae-service"])
+    ///
+    /// `uid`/`gid` are the user we are about to become; the helper
+    /// remembers them as the user it works for (see `guard::invoker`).
+    pub(crate) fn start_direct(uid: u32, gid: u32) -> Result<Client, ClientError> {
+        Self::spawn_env(
+            EXPECTED_EXE,
+            &["--ae-service"],
+            &[
+                ("AE_INVOKER_UID", uid.to_string()),
+                ("AE_INVOKER_GID", gid.to_string()),
+            ],
+        )
     }
 
     fn spawn(prog: &str, args: &[&str]) -> Result<Client, ClientError> {
-        let mut child = Command::new(prog)
-            .args(args)
+        Self::spawn_env(prog, args, &[])
+    }
+
+    fn spawn_env(
+        prog: &str,
+        args: &[&str],
+        envs: &[(&str, String)],
+    ) -> Result<Client, ClientError> {
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(ClientError::Spawn)?;
+            .stderr(Stdio::inherit());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(ClientError::Spawn)?;
         let (Some(tx), Some(rx)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();

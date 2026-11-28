@@ -88,11 +88,7 @@ fn append(line: &str) {
 /// this run's lines are added at the end, and the worst a mistake (or
 /// a planted symlink) can do is add lines to an existing file.
 pub(crate) fn session_open(path: &Path, command_line: &str) {
-    match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    match OpenOptions::new().create(true).append(true).open(path) {
         Ok(mut f) => {
             let _ = writeln!(f, "===");
             let _ = writeln!(f, "{}", command_line);

@@ -79,7 +79,7 @@ impl Stage {
         }
         self.n += 1;
         let dest = self.dir.join(format!("{}-{}", self.n, base));
-        let got = copy_file(src, &dest)?;
+        let got = copy_file(src, &dest, true)?;
         if got != want_sha {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -89,7 +89,7 @@ impl Stage {
         // A signature checks itself against the keyring: copied as is,
         // never trusted, never required.
         let (ssig, dsig) = (with_sig(src), with_sig(&dest));
-        if copy_file(&ssig, &dsig).is_err() {
+        if copy_file(&ssig, &dsig, true).is_err() {
             let _ = fs::remove_file(&dsig);
         }
         Ok(dest)
@@ -117,9 +117,20 @@ fn with_sig(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Root, whoever the helper runs as, or the invoking user.
+fn owner_ok(uid: u32) -> bool {
+    // SAFETY: plain getter.
+    let me = unsafe { libc::geteuid() };
+    uid == 0 || uid == me || super::guard::invoker().is_some_and(|(u, _)| u == uid)
+}
+
 /// No symlink, regular file only, never overwrites. Returns the sha256
 /// of the bytes actually written.
-fn copy_file(src: &Path, dest: &Path) -> io::Result<String> {
+///
+/// With `check_owner`, the file must belong to root or to the invoking
+/// user (`guard::invoker`): the hash the client sends proves the content
+/// is what it expects, not that the file is the user's to offer.
+fn copy_file(src: &Path, dest: &Path, check_owner: bool) -> io::Result<String> {
     let mut inp = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -127,6 +138,9 @@ fn copy_file(src: &Path, dest: &Path) -> io::Result<String> {
     let md = inp.metadata()?;
     if !md.is_file() {
         return Err(bad("not a regular file".into()));
+    }
+    if check_owner && !owner_ok(md.uid()) {
+        return Err(denied("file is not owned by you or root"));
     }
     if md.len() > MAX_FILE {
         return Err(bad("file too big".into()));
@@ -160,7 +174,7 @@ fn copy_file(src: &Path, dest: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct Tmp(PathBuf);
 

@@ -340,8 +340,9 @@ pub(crate) fn keep_explicit_names() -> HashSet<String> {
 
 /// `--sync-explicit`: explicit packages that are not in world, a world set
 /// or package.profile become dependencies, so depclean can see them.
-/// `auto` = run after a merge (one summary line, no prompt).
-pub(crate) fn sync_explicit(pretend: bool, ask: bool, auto: bool) -> bool {
+/// Always lists the packages and asks (Enter = No), also with `auto`
+/// (run after a merge, which only hides the "already match" message).
+pub(crate) fn sync_explicit(pretend: bool, _ask: bool, auto: bool) -> bool {
     let keep = keep_explicit_names();
     if keep.is_empty() {
         eprintln!(
@@ -362,22 +363,21 @@ pub(crate) fn sync_explicit(pretend: bool, ask: bool, auto: bool) -> bool {
         }
         return true;
     }
-    if !auto {
-        println!(
-            "{} {} explicit package(s) not in world or package.profile:",
-            ">>>".t_green().bold(),
-            demote.len()
-        );
-        for n in &demote {
-            println!("    {}", n);
-        }
-        if pretend {
-            println!(">>> --pretend: nothing changed.");
-            return true;
-        }
-        if !crate::confirm_action(ask, "demote") {
-            return true;
-        }
+    println!(
+        "{} {} explicit package(s) not in world or package.profile:",
+        ">>>".t_green().bold(),
+        demote.len()
+    );
+    for n in &demote {
+        println!("    {}", n);
+    }
+    if pretend {
+        println!(">>> --pretend: nothing changed.");
+        return true;
+    }
+    // Always asked (also after a merge); Enter and end of input mean No.
+    if !crate::packages::confirm_destructive("demote") {
+        return true;
     }
     crate::mark_asdeps(&demote);
     println!(

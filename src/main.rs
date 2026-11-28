@@ -3208,7 +3208,7 @@ fn become_invoking_user() {
     };
     // Best effort. If it fails, the first privileged call falls back to
     // the normal `sudo` start, as in a plain user run.
-    if let Err(e) = rootops::preopen_as_root() {
+    if let Err(e) = rootops::preopen_as_root(acc.uid, acc.gid) {
         eprintln!(
             "{} could not start the root helper directly ({}); will ask sudo later",
             ">>> Warning:".t_yellow().bold(),
@@ -4544,6 +4544,16 @@ fn run() -> anyhow::Result<()> {
             }
         };
         world_bare.extend(world_set::world_set_member_bares());
+        // An empty world would make every explicit package look
+        // untracked. Never prune from that.
+        if world_bare.is_empty() {
+            eprintln!(
+                "{} --prune: world is empty - refusing to remove every explicit package. \
+                 Fill it first (emerge --regen-world-from-explicit).",
+                ">>> Error:".t_red().bold()
+            );
+            std::process::exit(1);
+        }
         let installed = crate::alpm_db::explicit_names();
         let to_remove: Vec<String> = installed
             .into_iter()
@@ -4566,7 +4576,8 @@ fn run() -> anyhow::Result<()> {
         if cli.pretend {
             return Ok(());
         }
-        if !confirm_action(cli.ask, "unmerge") {
+        // Always asked, even without --ask; Enter and end of input mean No.
+        if !confirm_destructive("prune") {
             return Ok(());
         }
         match rootops::remove(helper::validate::RemoveMode::Prune, &to_remove, &mut |ev| {
@@ -5339,17 +5350,15 @@ fn run() -> anyhow::Result<()> {
                         eprint!(
                             "{} AE Force: Create .aenew for conflict files? Old files will stay in place [{}/{}] ",
                             ">>>".t_yellow().bold(),
-                            "Y".bold(),
-                            "n".bold()
+                            "y".bold(),
+                            "N".bold()
                         );
-                        use std::io::{self, Write};
-                        let _ = io::stdout().flush();
-                        let mut line = String::new();
-                        let ok = io::stdin().read_line(&mut line).is_ok()
-                            && matches!(
-                                line.trim().to_ascii_lowercase().as_str(),
-                                "" | "y" | "yes"
-                            );
+                        let _ = io::stderr().flush();
+                        // Enter and end of input mean No.
+                        let ok = matches!(
+                            read_line_raw().trim().to_ascii_lowercase().as_str(),
+                            "y" | "yes"
+                        );
                         if ok {
                             ae_opts.aenew = true;
                         }

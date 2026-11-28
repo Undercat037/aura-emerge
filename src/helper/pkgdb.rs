@@ -703,11 +703,6 @@ fn sysupgrade_in_with(
         })();
         let _ = alpm.trans_release();
         if (opts.aeforce || opts.aenew || opts.aekeep) && !tried && res.is_err() {
-            if movable.is_empty() {
-                if let Err(ref e) = res {
-                    movable = force_candidates_from_err(e);
-                }
-            }
             if !movable.is_empty() {
                 tried = true;
                 let ext = if opts.aeforce {
@@ -944,14 +939,6 @@ fn install_files_in_with(
         let res = run_install_files(alpm, files, level, opts.replace, &mut movable);
         let _ = alpm.trans_release();
         if (opts.aeforce || opts.aenew || opts.aekeep) && !tried && res.is_err() {
-            // Prefer the list from commit_error; if classification left
-            // everything "stuck", fall back to paths in the error text
-            // that exist as plain files (manual-install leftovers).
-            if movable.is_empty() {
-                if let Err(ref e) = res {
-                    movable = force_candidates_from_err(e);
-                }
-            }
             if !movable.is_empty() {
                 tried = true;
                 // --aeforce: old file -> `.aeforce`, the new one lands in its
@@ -980,34 +967,6 @@ fn install_files_in_with(
         break res;
     };
     finish_moves(opts, res, &moved, &ev)
-}
-
-/// Paths listed in a "file conflicts…" error that exist as non-directory
-/// entries on disk. Used when AE Force is on and the strict movable
-/// classifier rejected everything (root-relative path form, stale
-/// ownership, etc.).
-fn force_candidates_from_err(e: &io::Error) -> Vec<String> {
-    let msg = e.to_string();
-    let list = msg
-        .strip_prefix("file conflicts that cannot be moved:")
-        .or_else(|| msg.strip_prefix("conflicting files:"))
-        .unwrap_or("");
-    let mut out = Vec::new();
-    for f in list
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "...")
-    {
-        match fs::symlink_metadata(f) {
-            Ok(m) if !m.is_dir() => {
-                if !out.contains(&f.to_string()) {
-                    out.push(f.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 /// After the install: report `--aeforce`, swap for `--aenew` /

@@ -72,7 +72,9 @@ impl From<Reject> for ProtoError {
     }
 }
 
-/// What the client may ask. Names only, no paths, no commands.
+/// What the client may ask. No commands. Package names, plus the few
+/// requests that name files: `installfile` / `repoadd` (sha256 + path of a
+/// file owned by the invoking user or root) and `copyout` (invoking user only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Request {
     Ping,

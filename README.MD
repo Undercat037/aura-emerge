@@ -377,7 +377,7 @@ The check covers every source in the run: the repo plan (libalpm), AUR packages 
 
 ### Files without an owner: AE Force
 
-If an install would overwrite a file no package owns, emerge asks `AE Force: Create .aenew for conflict files?`. "Yes" leaves your file in place and stores the package's version as `<file>.aenew`.
+If an install would overwrite a file no package owns, emerge with `-a` asks `AE Force: Create .aenew for conflict files?` (Enter and end of input mean No). "Yes" leaves your file in place and stores the package's version as `<file>.aenew`. Without `-a`, `--aeforce` or `--noaefile` nothing is moved and the install stops. Files that an installed package owns are never touched by AE Force.
 
 | Flag | What happens |
 |------|--------------|
@@ -564,7 +564,7 @@ With `FEATURES="localrepo"`, missing `ae-aur` / `ae-abs` / `ae-local` sections a
 
 The frontend never runs as root. If started as root (`sudo emerge …`, `doas`, `pkexec`, `su -`), it first starts the root helper, then permanently drops privileges to the invoking user (taken from `AE_USER`, `SUDO_UID`, `DOAS_USER`, `PKEXEC_UID` or the audit login uid; if none is found — it stops). Started as a regular user, the helper is launched through `sudo` on first need. The resolver, AUR/ABS builds, the sandbox and all caches run unprivileged; all libalpm work (install/remove/sync/upgrade/`-U`, signature checks) goes through the helper (`--ae-service`), which validates every request and enforces `package.mask` itself (`helper refused: … masked by …`).
 
-**Helper start conditions:** the binary is owned by root and not group/world-writable (`install -m755 -o root -g root`), uid = 0, stdin/stdout are pipes (not a TTY), the parent process is alive. File conflicts on `-Su` / `-U` are resolved through AE Force instead of breaking the whole upgrade.
+**Helper start conditions:** the binary is owned by root and not group/world-writable (`install -m755 -o root -g root`), uid = 0, stdin/stdout are pipes (not a TTY), the parent process is alive and is the installed `/usr/bin/emerge` (directly or through sudo/doas/pkexec). The helper copies files only if they belong to root or to the invoking user, and `--outdistfiles` is written with that user's identity, never with a chown. File conflicts on `-Su` / `-U` are resolved through AE Force instead of breaking the whole upgrade.
 
 ### PKGBUILD scanning
 
@@ -690,8 +690,8 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--select` | Add to world without installing |
 | `--deselect` | Remove from world without uninstalling |
 | `--check-world` | Show world entries that are missing from the system or installed non-explicitly |
-| `--sync-explicit` | Mark as dependencies the explicitly installed packages that are not in world, in a world `@set` or in `package.profile` (so `-c` can see them). Standalone: runs immediately (`-p` lists, `-a` asks). With an install/upgrade: after it completes successfully. Can go in `EMERGE_DEFAULT_OPTS` |
-| `--prune` | Remove packages that are not in world |
+| `--sync-explicit` | Mark as dependencies the explicitly installed packages that are not in world, in a world `@set` or in `package.profile` (so `-c` can see them). Always shows the list and asks (Enter = No), also without `-a`; `-p` only lists. Refuses when world and `package.profile` are empty. With an install/upgrade: after it completes successfully. Not accepted in `EMERGE_DEFAULT_OPTS` |
+| `--prune` | Remove packages that are not in world. Always asks (Enter = No), also without `-a`; refuses when world is empty |
 | `--localrepo-clean` | Drop packages that are no longer on the system from `ae-aur` / `ae-abs` / `ae-local` (`FEATURES="localrepo"`; `-p` lists, `-a` asks) |
 | `--regen` | Recreate the package metadata cache |
 | `--regen-world` | Re-resolve repository prefixes in world |

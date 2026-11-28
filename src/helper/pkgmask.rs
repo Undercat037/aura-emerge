@@ -294,11 +294,12 @@ mod tests {
             (Some("extra".to_string()), "nano".to_string())
         );
         // Invalid entries are skipped, the rest still lands.
-        set_onetime(&["=extra/foo".to_string(), "ok".to_string(), "bad name".to_string()]);
-        assert_eq!(
-            onetime_for_test(),
-            vec![(None, "ok".to_string())]
-        );
+        set_onetime(&[
+            "=extra/foo".to_string(),
+            "ok".to_string(),
+            "bad name".to_string(),
+        ]);
+        assert_eq!(onetime_for_test(), vec![(None, "ok".to_string())]);
         set_onetime(&[]);
         assert!(onetime_for_test().is_empty());
     }

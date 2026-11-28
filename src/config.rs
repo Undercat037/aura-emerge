@@ -679,7 +679,6 @@ static SPECS: &[FlagSpec] = &[
     sw("--refresh", None),
     sw("--devel", None),
     sw("--keep-going", None),
-    sw("--sync-explicit", None),
     sw("--sudoloop", None),
     FlagSpec {
         long: "--exclude",

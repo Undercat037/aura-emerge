@@ -296,9 +296,7 @@ pub(crate) fn split_repo_atom(atom: &str) -> Result<(Option<String>, String), &'
 pub(crate) fn atom_repo(atom: &str) -> (String, Option<String>) {
     match atom.split_once('/') {
         Some(("Err", n)) => (n.to_string(), None),
-        Some((r, n)) if !n.is_empty() && !n.contains('/') => {
-            (n.to_string(), Some(r.to_string()))
-        }
+        Some((r, n)) if !n.is_empty() && !n.contains('/') => (n.to_string(), Some(r.to_string())),
         _ => (atom.to_string(), None),
     }
 }
@@ -493,10 +491,7 @@ mod tests {
             split_repo_atom("extra/nano").unwrap(),
             (Some("extra".to_string()), "nano".to_string())
         );
-        assert_eq!(
-            split_repo_atom("nano").unwrap(),
-            (None, "nano".to_string())
-        );
+        assert_eq!(split_repo_atom("nano").unwrap(), (None, "nano".to_string()));
         // The `!` blocker prefix carries no meaning here; drop it.
         assert_eq!(
             split_repo_atom("!aur/foo").unwrap(),

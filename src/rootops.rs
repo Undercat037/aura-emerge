@@ -50,8 +50,8 @@ pub(crate) fn with_helper<T>(
 /// no sudo prompt) and park it in the process-wide slot. Call right
 /// before `privdrop::become_user`; the helper keeps its root, the
 /// frontend does not.
-pub(crate) fn preopen_as_root() -> Result<(), ClientError> {
-    let mut c = Client::start_direct()?;
+pub(crate) fn preopen_as_root(uid: u32, gid: u32) -> Result<(), ClientError> {
+    let mut c = Client::start_direct(uid, gid)?;
     push_session_opts(&mut c)?;
     *HELPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
     Ok(())

@@ -909,16 +909,9 @@ fn install_files_resolving_conflicts(
     if let Some(list) = msg.strip_prefix("conflicting files:") {
         return retry_with_aeforce(pinned, opts, ask, list);
     }
-    // Some conflicts looked unmovable (path form / ownership). When the
-    // user asked for AE Force, still try the listed paths that exist as
-    // plain files — leftovers from a manual install often land here.
-    if let Some(list) = msg.strip_prefix("file conflicts that cannot be moved:") {
-        if rt.aeforce || rt.noaefile || ask {
-            return retry_with_aeforce(pinned, opts, ask, list);
-        }
-        eprintln!("{} {}", ">>> Error:".t_red().bold(), msg);
-        return false;
-    }
+    // "file conflicts that cannot be moved": at least one listed file is
+    // owned by an installed package (or is not a plain file). AE Force
+    // never touches those, so there is nothing to offer: show the error.
     if !msg.contains("conflicting dependencies") {
         eprintln!("{} {}", ">>> Error:".t_red().bold(), msg);
         return false;
@@ -1044,22 +1037,27 @@ fn retry_with_aeforce(
         if more {
             eprintln!("{} AE Force:  ... and more", ">>>".t_yellow().bold());
         }
+        // Nothing is moved without an explicit answer: without `--ask`
+        // there is no question, so nothing happens either. Enter and
+        // end of input mean No.
+        if !ask {
+            eprintln!(
+                "{} AE Force: not applied (use --ask to be asked, or --aeforce / --noaefile)",
+                ">>>".t_yellow().bold()
+            );
+            return false;
+        }
         eprint!(
             "{} AE Force: Create .aenew for conflict files? Old files will stay in place [{}/{}] ",
             ">>>".t_yellow().bold(),
-            "Yes".t_green().bold(),
-            "No".t_red().bold()
+            "y".bold(),
+            "N".bold()
         );
         let _ = io::stderr().flush();
-        let ok = if !ask {
-            eprintln!("Yes");
-            true
-        } else {
-            matches!(
-                crate::read_line_raw().trim().to_ascii_lowercase().as_str(),
-                "" | "y" | "yes"
-            )
-        };
+        let ok = matches!(
+            crate::read_line_raw().trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        );
         if !ok {
             eprintln!("{} Quitting.", ">>>".t_yellow().bold());
             return false;
@@ -1125,6 +1123,25 @@ pub(crate) fn confirm_conflict_unmerge(ask: bool) -> bool {
             "" | "y" | "yes"
         )
     };
+    if !ok {
+        println!("{} Quitting.", ">>>".t_yellow().bold());
+    }
+    ok
+}
+
+/// For removals and demotions that must never run on a default: the
+/// question is asked even without `--ask`, and Enter or end of input
+/// mean No.
+pub(crate) fn confirm_destructive(action: &str) -> bool {
+    print!(
+        "Would you like to {} these packages? [{}/{}] ",
+        action,
+        "y".bold(),
+        "N".bold()
+    );
+    let _ = io::stdout().flush();
+    let answer = crate::read_line_raw();
+    let ok = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     if !ok {
         println!("{} Quitting.", ">>>".t_yellow().bold());
     }

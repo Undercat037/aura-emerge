@@ -332,14 +332,17 @@ pub(crate) fn become_user(acc: &Account) -> Result<(), DropError> {
     }
     verify_dropped(acc)?;
 
-    // The kernel marks a process that changed uid as non-dumpable, which
-    // leaves /proc/self/* root-owned and breaks tools that look there
-    // (bwrap, ps-like helpers). We are an ordinary user process now.
+    // The kernel marks a process that changed uid as non-dumpable. It stays
+    // that way: this process holds the pipe to the root helper, and a
+    // dumpable process can be read or ptrace-attached by every other
+    // process of the same user. Children are not affected: exec makes
+    // them dumpable again, so bwrap, makepkg and friends see their own
+    // /proc/self as usual.
     // SAFETY: prctl with integer args only.
     unsafe {
         libc::prctl(
             libc::PR_SET_DUMPABLE,
-            1 as libc::c_ulong,
+            0 as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,

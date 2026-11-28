@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Only this binary may run as the helper.
 pub(crate) const EXPECTED_EXE: &str = "/usr/bin/emerge";
@@ -20,6 +21,23 @@ pub(crate) const FD_OUT: i32 = 4;
 const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// prctl() is variadic and wants full-width args.
 const ZERO: libc::c_ulong = 0;
+
+/// Programs that may sit between the front end and the helper.
+const ELEVATORS: &[&str] = &[
+    "/usr/bin/sudo",
+    "/usr/bin/sudo-rs",
+    "/usr/bin/doas",
+    "/usr/bin/pkexec",
+];
+
+/// Who the helper works for (uid, gid), fixed once at start. `None` when
+/// nothing trustworthy says (then only root-owned input is accepted and
+/// nothing is written on behalf of a user).
+static INVOKER: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+
+pub(crate) fn invoker() -> Option<(u32, u32)> {
+    INVOKER.get().copied().flatten()
+}
 
 #[derive(Debug)]
 pub(crate) struct GuardError(String);
@@ -51,6 +69,11 @@ pub(crate) fn harden() -> Result<(), GuardError> {
     if !is_channel(0) || !is_channel(1) {
         return Err(err("stdin/stdout must be pipes/sockets"));
     }
+    // Who started us: the installed front end, directly or through
+    // sudo/doas/pkexec. Must happen before clean_env() drops what the
+    // starter handed over.
+    let hops = find_starter(ppid)?;
+    let _ = INVOKER.set(read_invoker(hops == 0));
     clean_env();
 
     unsafe { libc::umask(0o077) };
@@ -135,6 +158,73 @@ fn check_exe_in(link: &Path, expected: &Path, uid: u32) -> Result<(), GuardError
         return Err(err("binary not root-owned or is writable by others"));
     }
     Ok(())
+}
+
+/// The executable behind `pid`. Root may read any `/proc/<pid>/exe`.
+fn exe_of(pid: i32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{}/exe", pid)).ok()
+}
+
+/// Parent of `pid` from `/proc/<pid>/stat`.
+fn ppid_of(pid: i32) -> Option<i32> {
+    let st = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    ppid_from_stat(&st)
+}
+
+/// `pid (comm) S ppid ...`: comm may hold spaces and parentheses, so
+/// everything is counted from the last `)`.
+fn ppid_from_stat(st: &str) -> Option<i32> {
+    let rest = st.get(st.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Is `pid` the installed front end? A binary replaced while it runs
+/// (an upgrade of aura-emerge itself) reads `... (deleted)`.
+fn is_front_end(pid: i32) -> bool {
+    let Some(exe) = exe_of(pid) else {
+        return false;
+    };
+    let exe = exe.to_string_lossy().into_owned();
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe.as_str());
+    exe == EXPECTED_EXE
+}
+
+/// Walks up from `ppid` over sudo/doas/pkexec processes (sudo may have
+/// a monitor process too) until the installed front end turns up.
+/// Returns how many elevator hops it took (0 = started by it directly).
+fn find_starter(ppid: i32) -> Result<u32, GuardError> {
+    let mut pid = ppid;
+    for hops in 0..4u32 {
+        if is_front_end(pid) {
+            return Ok(hops);
+        }
+        let Some(exe) = exe_of(pid) else {
+            break;
+        };
+        if !ELEVATORS.iter().any(|e| exe.as_path() == Path::new(e)) {
+            break;
+        }
+        let Some(up) = ppid_of(pid) else {
+            break;
+        };
+        pid = up;
+    }
+    Err(err("not started by the installed emerge front end"))
+}
+
+/// uid/gid of the invoking user. Root's own front end passes it in
+/// `AE_INVOKER_UID/GID` (only trusted when it started us directly);
+/// through sudo it is `SUDO_UID/GID`, which sudo sets itself.
+fn read_invoker(direct: bool) -> Option<(u32, u32)> {
+    let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    let pair = |u: &str, g: &str| match (num(u), num(g)) {
+        (Some(u), Some(g)) if u != 0 => Some((u, g)),
+        _ => None,
+    };
+    if direct && let Some(p) = pair("AE_INVOKER_UID", "AE_INVOKER_GID") {
+        return Some(p);
+    }
+    pair("SUDO_UID", "SUDO_GID")
 }
 
 /// If 0/1/2 are closed, later open() would reuse them. Plug with /dev/null.
@@ -236,6 +326,21 @@ mod tests {
         assert!(check_exe_in(link, Path::new(EXPECTED_EXE), euid()).is_err());
         assert!(check_exe_in(link, &me, euid() + 1).is_err());
         assert!(check_exe_in(Path::new("/nonexistent"), &me, euid()).is_err());
+    }
+
+    #[test]
+    fn ppid_is_counted_from_the_last_paren() {
+        assert_eq!(ppid_from_stat("12 (emerge) S 7 12 12 0"), Some(7));
+        assert_eq!(ppid_from_stat("12 (a) b (c)) S 99 1 1 0"), Some(99));
+        assert_eq!(ppid_from_stat("garbage"), None);
+        assert_eq!(ppid_from_stat("12 (x) S"), None);
+    }
+
+    #[test]
+    fn a_test_binary_is_not_the_front_end() {
+        let me = std::process::id() as i32;
+        assert!(!is_front_end(me));
+        assert!(find_starter(me).is_err());
     }
 
     #[test]

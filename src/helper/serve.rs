@@ -5,7 +5,6 @@
 //! `Backend`, so it can be tested with a mock.
 
 use std::io::{self, BufRead, ErrorKind, Write};
-use std::os::unix::io::AsRawFd;
 
 use super::fsio;
 use super::localrepo;
@@ -262,40 +261,98 @@ pub(crate) fn serve<R: BufRead, W: Write, B: Backend>(
     }
 }
 
+/// This thread's filesystem identity, switched to a user and put back on
+/// drop. With it, the kernel applies that user's permissions to every
+/// path operation and new files belong to them: nothing needs a chown,
+/// and a symlink planted in the destination cannot lead anywhere the
+/// user could not already write.
+struct FsIdentity {
+    old_uid: u32,
+    old_gid: u32,
+}
+
+impl FsIdentity {
+    fn enter(uid: u32, gid: u32) -> io::Result<FsIdentity> {
+        // SAFETY: setfsgid/setfsuid only change this thread's filesystem
+        // ids. gid first, while we still may. Both return the old id.
+        let old_gid = unsafe { libc::setfsgid(gid) } as u32;
+        let old_uid = unsafe { libc::setfsuid(uid) } as u32;
+        let id = FsIdentity { old_uid, old_gid };
+        // They cannot report failure: set again and read the value back.
+        let now_uid = unsafe { libc::setfsuid(uid) } as u32;
+        let now_gid = unsafe { libc::setfsgid(gid) } as u32;
+        if now_uid != uid || now_gid != gid {
+            return Err(io::Error::other("cannot switch to the invoking user"));
+        }
+        Ok(id)
+    }
+}
+
+impl Drop for FsIdentity {
+    fn drop(&mut self) {
+        // uid first: root is needed to put the gid back.
+        // SAFETY: as in `enter`.
+        unsafe {
+            libc::setfsuid(self.old_uid);
+            libc::setfsgid(self.old_gid);
+        }
+    }
+}
+
 /// Root-side copy for `--outdistfiles`: CacheDir is root-owned, so the
-/// user frontend cannot read the archives itself.
+/// user frontend cannot read the archives itself. Only for the user the
+/// helper was started for (`guard::invoker`); the uid/gid in the request
+/// must match it. Sources are opened as root first, then the destination
+/// is created and written with that user's identity.
 fn copy_out(uid: u32, gid: u32, dest: &str, files: &[String]) -> io::Result<()> {
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
-    let dest = Path::new(dest);
-    fs::create_dir_all(dest)?;
-    // Own the directory as the calling user so later copies / cleanup work.
-    // SAFETY: chown on a path we just created.
-    let cdest = std::ffi::CString::new(dest.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dest NUL"))?;
-    if unsafe { libc::chown(cdest.as_ptr(), uid, gid) } != 0 {
-        return Err(io::Error::last_os_error());
+    let denied = |m: &str| io::Error::new(io::ErrorKind::PermissionDenied, m.to_string());
+    let Some((iuid, igid)) = super::guard::invoker() else {
+        return Err(denied("copyout: the invoking user is not known"));
+    };
+    if uid != iuid || gid != igid {
+        return Err(denied("copyout: only for the invoking user"));
     }
+
+    let mut srcs: Vec<(std::ffi::OsString, fs::File)> = Vec::new();
     for src in files {
         let sp = Path::new(src);
         let name = sp.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad src {}", src))
         })?;
-        let dp = dest.join(name);
-        let mut in_f = fs::OpenOptions::new()
+        let f = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(sp)?;
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a regular file: {}", src),
+            ));
+        }
+        srcs.push((name.to_os_string(), f));
+    }
+
+    let _as_user = FsIdentity::enter(iuid, igid)?;
+    let dest = Path::new(dest);
+    fs::create_dir_all(dest)?;
+    for (name, mut in_f) in srcs {
         let mut out_f = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o644)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&dp)?;
+            .open(dest.join(&name))?;
+        // Never write into something the user does not own (a hard
+        // link or a file somebody else made in a shared directory).
+        if out_f.metadata()?.uid() != iuid {
+            return Err(denied("copyout: destination file is not yours"));
+        }
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = in_f.read(&mut buf)?;
@@ -305,13 +362,6 @@ fn copy_out(uid: u32, gid: u32, dest: &str, files: &[String]) -> io::Result<()> 
             out_f.write_all(&buf[..n])?;
         }
         out_f.sync_all()?;
-        // SAFETY: fchown on the dest fd.
-        if unsafe { libc::fchown(out_f.as_raw_fd(), uid, gid) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        drop(out_f);
-        // Tell the frontend the final path via an event? optional.
-        let _ = src;
     }
     Ok(())
 }

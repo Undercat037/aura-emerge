@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
-use super::validate::{self, Reject, Target, MAX_BATCH};
+use super::validate::{self, MAX_BATCH, Reject, Target};
 
 /// New files are 0644 whatever the umask (client reads world/log).
 const FILE_MODE: libc::mode_t = 0o644;
@@ -200,7 +200,7 @@ pub(crate) fn replace(target: Target, lines: &[String]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

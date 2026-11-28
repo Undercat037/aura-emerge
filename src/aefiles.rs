@@ -33,10 +33,12 @@ fn split_ae(name: &str) -> Option<(&str, &'static str)> {
             return Some((stem, ext));
         }
         if let Some((head, n)) = name.rsplit_once('.')
-            && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                && let Some(stem) = head.strip_suffix(ext) {
-                    return Some((stem, ext));
-                }
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && let Some(stem) = head.strip_suffix(ext)
+        {
+            return Some((stem, ext));
+        }
     }
     None
 }
