@@ -72,6 +72,23 @@ fn note_open_error(msg: &str) {
     }
 }
 
+/// IgnorePkg / IgnoreGroup of pacman.conf on the handle, whether or not
+/// `alpm_with_conf` already did it (names already there are skipped).
+pub(crate) fn apply_conf_ignores(alpm: &mut Alpm, conf: &PacmanConfig) {
+    let have: Vec<String> = alpm.ignorepkgs().iter().map(|s| s.to_string()).collect();
+    for p in &conf.ignore_pkg {
+        if !have.contains(p) {
+            let _ = alpm.add_ignorepkg(p.as_str());
+        }
+    }
+    let have: Vec<String> = alpm.ignoregroups().iter().map(|s| s.to_string()).collect();
+    for g in &conf.ignore_group {
+        if !have.contains(g) {
+            let _ = alpm.add_ignoregroup(g.as_str());
+        }
+    }
+}
+
 fn open() -> Option<Alpm> {
     let conf = match PacmanConfig::new() {
         Ok(c) => c,
@@ -87,6 +104,7 @@ fn open() -> Option<Alpm> {
             return None;
         }
     };
+    apply_conf_ignores(&mut alpm, &conf);
     // FEATURES="repos": same effective repo order as the root helper.
     if let Err(e) = crate::repos::apply_to_alpm(&mut alpm) {
         eprintln!("emerge: repos.conf: {}", e);

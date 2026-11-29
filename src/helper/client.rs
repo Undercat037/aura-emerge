@@ -49,6 +49,40 @@ pub(crate) struct Client {
     broken: bool,
 }
 
+/// `.pacnew` / `.pacsave` files libalpm created during a call, waiting to
+/// be listed by `report_conf_files`.
+static CONF_FILES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_conf_file(path: &str) {
+    if let Ok(mut g) = CONF_FILES.lock()
+        && g.len() < 256
+        && !g.iter().any(|x| x == path)
+    {
+        g.push(path.to_string());
+    }
+}
+
+/// Lists the config files kept aside since the last call, once.
+pub(crate) fn report_conf_files() {
+    use crate::theme::Themed;
+    use colored::Colorize;
+    let list = match CONF_FILES.lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
+        Err(_) => return,
+    };
+    if list.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{} {} configuration file(s) were kept aside - review and merge them:",
+        ">>>".t_yellow().bold(),
+        list.len()
+    );
+    for f in list {
+        eprintln!("    {}", f);
+    }
+}
+
 impl Client {
     /// `sudo /usr/bin/emerge --ae-service`, then a ping handshake so
     /// a denied password fails here and not on the first real request.
@@ -143,7 +177,10 @@ impl Client {
         proto::write_request(&mut self.tx, req)?;
         loop {
             match proto::read_response(&mut self.rx)? {
-                Response::Event(t) => on_event(&t),
+                Response::Event(t) => match t.strip_prefix("conf ") {
+                    Some(f) => note_conf_file(f),
+                    None => on_event(&t),
+                },
                 Response::Done => return Ok(()),
                 Response::Fail(m) => return Err(ClientError::Refused(m)),
             }

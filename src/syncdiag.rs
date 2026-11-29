@@ -188,8 +188,10 @@ pub(crate) fn diagnose(raw: &str, failed: &[String], skip: &dyn Fn(&str) -> Stri
         hints.push(Hint {
             title: "The package database is locked".to_string(),
             fixes: vec![
-                "check for a running pacman/emerge: eselect db status".to_string(),
-                "remove a stale lock: eselect db unlock".to_string(),
+                "make sure no other pacman/emerge is running: pgrep -a 'pacman|emerge'"
+                    .to_string(),
+                "if none is, the lock is stale: remove it with  sudo rm /var/lib/pacman/db.lck"
+                    .to_string(),
             ],
         });
     }

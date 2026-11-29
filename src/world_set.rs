@@ -340,8 +340,10 @@ pub(crate) fn keep_explicit_names() -> HashSet<String> {
 
 /// `--sync-explicit`: explicit packages that are not in world, a world set
 /// or package.profile become dependencies, so depclean can see them.
-/// Always lists the packages and asks (Enter = No), also with `auto`
-/// (run after a merge, which only hides the "already match" message).
+/// `auto` = `FEATURES="sync-explicit"` after a merge: the user switched it
+/// on in make.conf, so no list and no question, one summary line. Without
+/// it the packages are listed and asked about (Enter = No), also without
+/// `-a`. An empty world and profile is refused either way.
 pub(crate) fn sync_explicit(pretend: bool, _ask: bool, auto: bool) -> bool {
     let keep = keep_explicit_names();
     if keep.is_empty() {
@@ -363,21 +365,22 @@ pub(crate) fn sync_explicit(pretend: bool, _ask: bool, auto: bool) -> bool {
         }
         return true;
     }
-    println!(
-        "{} {} explicit package(s) not in world or package.profile:",
-        ">>>".t_green().bold(),
-        demote.len()
-    );
-    for n in &demote {
-        println!("    {}", n);
-    }
-    if pretend {
-        println!(">>> --pretend: nothing changed.");
-        return true;
-    }
-    // Always asked (also after a merge); Enter and end of input mean No.
-    if !crate::packages::confirm_destructive("demote") {
-        return true;
+    if !auto {
+        println!(
+            "{} {} explicit package(s) not in world or package.profile:",
+            ">>>".t_green().bold(),
+            demote.len()
+        );
+        for n in &demote {
+            println!("    {}", n);
+        }
+        if pretend {
+            println!(">>> --pretend: nothing changed.");
+            return true;
+        }
+        if !crate::packages::confirm_destructive("demote") {
+            return true;
+        }
     }
     crate::mark_asdeps(&demote);
     println!(

@@ -3289,8 +3289,14 @@ fn main() {
     }
     // --sync-explicit (e.g. from EMERGE_DEFAULT_OPTS): only after something
     // was really merged, never after -p, searches or failed runs.
-    if runtime::get().sync_explicit && logbook::merged_any() {
-        world_set::sync_explicit(false, false, true);
+    if logbook::merged_any() {
+        if runtime::config().has_feature("sync-explicit") {
+            // FEATURES="sync-explicit": switched on in make.conf.
+            world_set::sync_explicit(false, false, true);
+        } else if runtime::get().sync_explicit {
+            // `--sync-explicit` typed next to an install: list and ask.
+            world_set::sync_explicit(false, false, false);
+        }
     }
 }
 

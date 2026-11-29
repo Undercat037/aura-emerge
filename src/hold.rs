@@ -247,6 +247,54 @@ pub(crate) fn report_protected(held: &[(String, &HoldEntry)]) {
     report_held(held, "protected from removal");
 }
 
+// ── HoldPkg (pacman.conf) ────────────────────────────────────────────────────
+
+static HOLDPKG: OnceLock<Vec<String>> = OnceLock::new();
+
+/// `HoldPkg` of pacman.conf. pacman matches exact names, so do we.
+pub(crate) fn hold_pkgs() -> &'static [String] {
+    HOLDPKG.get_or_init(|| {
+        alpm_utils::config::Config::new()
+            .map(|c| c.hold_pkg)
+            .unwrap_or_default()
+    })
+}
+
+/// Which of `names` (atoms with a repo prefix are fine) are in `hold`.
+fn held_among(hold: &[String], names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in names {
+        let (bare, _) = crate::mask::atom_repo(n);
+        if hold.iter().any(|h| *h == bare) && !out.contains(&bare) {
+            out.push(bare);
+        }
+    }
+    out
+}
+
+/// A removal that contains a HoldPkg package goes ahead only when the
+/// user types that package's name. End of input or anything else refuses
+/// the whole removal.
+pub(crate) fn confirm_holdpkg(names: &[String]) -> Result<(), String> {
+    let held = held_among(hold_pkgs(), names);
+    if held.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "{} HoldPkg (pacman.conf): removing {} can leave the system unusable.",
+        ">>> Warning:".t_yellow().bold(),
+        held.join(", ")
+    );
+    for h in &held {
+        eprint!("    Type the package name to confirm ({}): ", h);
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if crate::read_line_raw().trim() != h {
+            return Err(format!("{}: HoldPkg - removal not confirmed", h));
+        }
+    }
+    Ok(())
+}
+
 // ── freeze ───────────────────────────────────────────────────────────────────
 
 static FREEZE: OnceLock<HoldList> = OnceLock::new();
@@ -332,6 +380,19 @@ mod tests {
         let d = e.describe();
         assert!(d.contains("extra/linux"));
         assert!(d.contains("test:1"));
+    }
+
+    #[test]
+    fn holdpkg_matches_exact_bare_names() {
+        let hold = vec!["pacman".to_string(), "glibc".to_string()];
+        let names = vec![
+            "core/glibc".to_string(),
+            "glibc".to_string(),
+            "pacman-contrib".to_string(),
+            "vim".to_string(),
+        ];
+        assert_eq!(held_among(&hold, &names), vec!["glibc".to_string()]);
+        assert!(held_among(&[], &names).is_empty());
     }
 
     #[test]

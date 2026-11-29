@@ -14,6 +14,7 @@ pub(crate) mod pkgmask;
 pub(crate) mod proto;
 pub(crate) mod reposconf;
 pub(crate) mod serve;
+pub(crate) mod signals;
 pub(crate) mod sha256;
 pub(crate) mod stage;
 pub(crate) mod validate;
@@ -29,6 +30,7 @@ pub(crate) fn run() -> i32 {
         eprintln!("emerge helper: {}", e);
         return 1;
     }
+    signals::install();
     // SAFETY: harden() checked fd 3/4 are open pipes/sockets and closed
     // everything above; we take ownership exactly once, here.
     let (inp, mut out) = unsafe {
@@ -39,6 +41,18 @@ pub(crate) fn run() -> i32 {
     };
     match serve::serve(&mut BufReader::new(inp), &mut out, &mut serve::Real) {
         Ok(()) => 0,
+        // The front end is gone (Ctrl-C, closed terminal, killed): there is
+        // nobody to report to, and the message would only land on the
+        // user's next prompt.
+        Err(proto::ProtoError::Eof) => 1,
+        Err(proto::ProtoError::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            1
+        }
         Err(e) => {
             eprintln!("emerge helper: {}", e);
             1

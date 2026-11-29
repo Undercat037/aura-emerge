@@ -182,6 +182,7 @@ Syntax is bash-like: `KEY="..."`, `KEY='...'` (literal, no expansion) or `KEY=(a
 |-------|-----------------|
 | `localrepo` | local repositories `ae-aur` / `ae-abs` / `ae-local` ([details](#local-repositories)) |
 | `repos` | Portage-style `repos.conf` ([details](#reposconf)) |
+| `sync-explicit` | after every successful merge, mark explicit packages that are not in world, a world `@set` or `package.profile` as dependencies, without asking (same as `--sync-explicit`, which lists and asks). Refuses when world and `package.profile` are empty |
 
 Unknown tokens are read and shown in `--info` but do nothing. `emerge --info` prints the effective `FEATURES` and the values that override makepkg. [**=> make.conf example**](misc/make.conf)
 
@@ -422,6 +423,12 @@ emerge --revdep-rebuild          # scan, then ask before fixing
 `-C` removes the named packages, `-c` removes orphans, `--prune` removes everything that is not in world. `-C` prints what is `selected`, `protected` and `omitted`; then `-C` and `-c` wait 5 seconds (`Unmerging in: 5 4 3 2 1`, Ctrl-C aborts) unless `-a` has already asked or `-p` is set. After `-C`, the names are also dropped from world.
 
 `-c` never removes a world entry, a member of a set recorded in world, a `package.protect` entry or an `@system` package from the profile. It reports how many were skipped; `--show-protected` lists them. With arguments, `-c` acts as a dependency-aware unmerge: only packages nobody needs are removed (`-cv` shows the reverse dependencies that block removal).
+
+**Also respected from `pacman.conf`:** `HoldPkg` (removing such a package needs its name typed as confirmation, on every removal path), `IgnorePkg` and `IgnoreGroup` (not upgraded).
+
+Removing a package keeps its modified configuration files as `<file>.pacsave`, as `pacman -R` does, and every `.pacnew` / `.pacsave` that libalpm creates is listed after the transaction.
+
+SIGINT, SIGTERM and SIGHUP (and the death of the front end) interrupt a running transaction at libalpm's next safe point and release the database lock; a stale `db.lck` is not left behind.
 
 ```bash
 emerge -cp --show-protected
@@ -690,8 +697,8 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--select` | Add to world without installing |
 | `--deselect` | Remove from world without uninstalling |
 | `--check-world` | Show world entries that are missing from the system or installed non-explicitly |
-| `--sync-explicit` | Mark as dependencies the explicitly installed packages that are not in world, in a world `@set` or in `package.profile` (so `-c` can see them). Always shows the list and asks (Enter = No), also without `-a`; `-p` only lists. Refuses when world and `package.profile` are empty. With an install/upgrade: after it completes successfully. Not accepted in `EMERGE_DEFAULT_OPTS` |
-| `--prune` | Remove packages that are not in world. Always asks (Enter = No), also without `-a`; refuses when world is empty |
+| `--sync-explicit` | Mark as dependencies the explicitly installed packages that are not in world, in a world `@set` or in `package.profile` (so `-c` can see them). Always shows the list and asks, also without `-a`; `-p` only lists. Refuses when world and `package.profile` are empty. With an install/upgrade: after it completes successfully. Not accepted in `EMERGE_DEFAULT_OPTS` |
+| `--prune` | Remove packages that are not in world. Always asks, also without `-a`; refuses when world is empty |
 | `--localrepo-clean` | Drop packages that are no longer on the system from `ae-aur` / `ae-abs` / `ae-local` (`FEATURES="localrepo"`; `-p` lists, `-a` asks) |
 | `--regen` | Recreate the package metadata cache |
 | `--regen-world` | Re-resolve repository prefixes in world |

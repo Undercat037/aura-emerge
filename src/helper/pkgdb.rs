@@ -126,16 +126,18 @@ where
 /// Keeps pacman.conf SigLevel so package/db signatures are verified
 /// (user-side `alpm_db::open` turns them off to avoid gpg "unsafe
 /// ownership" on `/etc/pacman.d/gnupg`).
-fn open() -> io::Result<Alpm> {
+fn open() -> io::Result<super::signals::Tracked> {
     let conf = Config::new().map_err(|e| fail(format!("pacman.conf: {}", e)))?;
     let mut alpm = alpm_with_conf(&conf).map_err(|e| fail(format!("libalpm: {}", e)))?;
+    crate::alpm_db::apply_conf_ignores(&mut alpm, &conf);
     // FEATURES="repos": replace sync dbs with /etc/portage/repos.conf order.
     if let Err(e) = super::reposconf::apply_to_alpm(&mut alpm) {
         return Err(fail(format!("repos.conf: {}", e)));
     }
     ensure_hook_dirs(&mut alpm);
     capture_log(&alpm);
-    Ok(alpm)
+    // From here a signal can interrupt the transaction cleanly.
+    Ok(super::signals::Tracked::new(alpm, &conf.db_path))
 }
 
 /// Register every required HookDir if not already present (idempotent).
@@ -246,8 +248,24 @@ fn wire_events(alpm: &mut Alpm, tx: mpsc::Sender<String>) {
             };
             let _ = tx.send(line);
         }
+        // A config file libalpm kept aside: the package's new version
+        // (`.pacnew`) or the removed package's modified one (`.pacsave`).
+        // The front end collects these and lists them after the call.
+        alpm::Event::PacnewCreated(e) => {
+            let _ = tx.send(conf_line(e.file(), "pacnew"));
+        }
+        alpm::Event::PacsaveCreated(e) => {
+            let _ = tx.send(conf_line(e.file(), "pacsave"));
+        }
         _ => {}
     });
+}
+
+/// `conf <path>.<suffix>` event line; control characters cannot break
+/// the line protocol.
+fn conf_line(file: &str, suffix: &str) -> String {
+    let clean = file.replace(|c: char| c.is_control(), "?");
+    format!("conf {}.{}", clean, suffix)
 }
 
 /// Run `work` on a fresh Alpm handle in a worker thread; forward events live.
@@ -332,8 +350,10 @@ fn apply(alpm: &Alpm, reason: PackageReason, names: &[&str]) -> io::Result<()> {
 fn flags_for(mode: RemoveMode) -> TransFlag {
     match mode {
         RemoveMode::Plain => TransFlag::NONE,
-        RemoveMode::Unmerge => TransFlag::NO_SAVE | TransFlag::NO_DEPS | TransFlag::NO_DEP_VERSION,
-        RemoveMode::Prune => TransFlag::RECURSE | TransFlag::NO_SAVE,
+        // No NO_SAVE: a modified config file of a removed package is kept
+        // as `.pacsave`, like `pacman -R` does, instead of being deleted.
+        RemoveMode::Unmerge => TransFlag::NO_DEPS | TransFlag::NO_DEP_VERSION,
+        RemoveMode::Prune => TransFlag::RECURSE,
     }
 }
 
@@ -1489,13 +1509,21 @@ mod tests {
     }
 
     #[test]
+    fn conf_line_keeps_one_line() {
+        assert_eq!(conf_line("/etc/a.conf", "pacnew"), "conf /etc/a.conf.pacnew");
+        assert_eq!(conf_line("/etc/a\nb", "pacsave"), "conf /etc/a?b.pacsave");
+    }
+
+    #[test]
     fn flags_match_remove_options() {
         assert_eq!(flags_for(RemoveMode::Plain), TransFlag::NONE);
         let u = flags_for(RemoveMode::Unmerge);
-        assert!(u.contains(TransFlag::NO_SAVE | TransFlag::NO_DEPS | TransFlag::NO_DEP_VERSION));
+        assert!(u.contains(TransFlag::NO_DEPS | TransFlag::NO_DEP_VERSION));
         assert!(!u.contains(TransFlag::RECURSE));
+        assert!(!u.contains(TransFlag::NO_SAVE));
         let p = flags_for(RemoveMode::Prune);
-        assert!(p.contains(TransFlag::RECURSE | TransFlag::NO_SAVE));
+        assert!(p.contains(TransFlag::RECURSE));
+        assert!(!p.contains(TransFlag::NO_SAVE));
         assert!(!p.contains(TransFlag::NO_DEPS));
     }
 

@@ -67,9 +67,10 @@ impl Target {
 pub(crate) enum RemoveMode {
     /// `-R`: refuses if something still needs the package.
     Plain,
-    /// `-Rdd --nosave` (`emerge -C`): unconditional, no .pacsave.
+    /// `-Rdd` (`emerge -C`): unconditional; modified configs become .pacsave.
     Unmerge,
-    /// `-Rns` (prune/depclean): takes unneeded deps too, no .pacsave.
+    /// `-Rs` (prune/depclean): takes unneeded deps too; modified configs
+    /// become .pacsave.
     Prune,
 }
 

@@ -43,6 +43,8 @@ pub(crate) fn with_helper<T>(
     if dead {
         *slot = None;
     }
+    // `.pacnew` / `.pacsave` files the call left behind.
+    crate::helper::client::report_conf_files();
     r
 }
 
@@ -240,6 +242,8 @@ pub(crate) fn remove(
     if names.is_empty() {
         return Ok(());
     }
+    // pacman.conf HoldPkg: every removal path ends here.
+    crate::hold::confirm_holdpkg(names)?;
     with_helper(|c| c.remove(mode, names, on_event)).map_err(|e| e.to_string())
 }
 
