@@ -661,13 +661,21 @@ pub(crate) fn feature_enabled(name: &str) -> bool {
     on
 }
 
-/// Map a pacman `SigLevel =` string to libalpm flags.
-/// Tokens apply left-to-right and *override* the package/database half they
-/// touch (same as pacman): `Required DatabaseOptional` ⇒ packages required,
-/// databases optional — not both DATABASE and DATABASE_OPTIONAL at once.
+/// pacman's default when nothing is said: `Required DatabaseOptional`.
+fn default_siglevel() -> SigLevel {
+    SigLevel::PACKAGE | SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL
+}
+
+/// Map a pacman `SigLevel =` string to libalpm flags, the way pacman does.
+/// Tokens apply left-to-right and override the package/database half they
+/// touch. In libalpm `PACKAGE` / `DATABASE` mean "check the signature" and
+/// the `*_OPTIONAL` bit means "a missing signature is fine": `Optional`
+/// sets both, `Required` sets the first and clears the second. A database
+/// level without `DATABASE` is never downloaded or verified, which left
+/// stale `.db.sig` files next to fresh databases.
 pub(crate) fn parse_siglevel(s: Option<&str>) -> SigLevel {
     let Some(s) = s.map(str::trim).filter(|t| !t.is_empty()) else {
-        return SigLevel::PACKAGE | SigLevel::DATABASE_OPTIONAL;
+        return default_siglevel();
     };
     if s.eq_ignore_ascii_case("Never") {
         return SigLevel::NONE;
@@ -678,8 +686,10 @@ pub(crate) fn parse_siglevel(s: Option<&str>) -> SigLevel {
         match t.as_str() {
             "never" => return SigLevel::NONE,
             "optional" => {
-                level.remove(SigLevel::PACKAGE | SigLevel::DATABASE);
-                level |= SigLevel::PACKAGE_OPTIONAL | SigLevel::DATABASE_OPTIONAL;
+                level |= SigLevel::PACKAGE
+                    | SigLevel::PACKAGE_OPTIONAL
+                    | SigLevel::DATABASE
+                    | SigLevel::DATABASE_OPTIONAL;
             }
             "required" => {
                 level.remove(SigLevel::PACKAGE_OPTIONAL | SigLevel::DATABASE_OPTIONAL);
@@ -700,8 +710,10 @@ pub(crate) fn parse_siglevel(s: Option<&str>) -> SigLevel {
                     | SigLevel::DATABASE_MARGINAL_OK;
             }
             "packageoptional" => {
-                level.remove(SigLevel::PACKAGE);
-                level |= SigLevel::PACKAGE_OPTIONAL;
+                level |= SigLevel::PACKAGE | SigLevel::PACKAGE_OPTIONAL;
+            }
+            "packagenever" => {
+                level.remove(SigLevel::PACKAGE | SigLevel::PACKAGE_OPTIONAL);
             }
             "packagerequired" => {
                 level.remove(SigLevel::PACKAGE_OPTIONAL);
@@ -711,8 +723,10 @@ pub(crate) fn parse_siglevel(s: Option<&str>) -> SigLevel {
                 level |= SigLevel::PACKAGE_UNKNOWN_OK | SigLevel::PACKAGE_MARGINAL_OK;
             }
             "databaseoptional" => {
-                level.remove(SigLevel::DATABASE);
-                level |= SigLevel::DATABASE_OPTIONAL;
+                level |= SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL;
+            }
+            "databasenever" => {
+                level.remove(SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL);
             }
             "databaserequired" => {
                 level.remove(SigLevel::DATABASE_OPTIONAL);
@@ -725,7 +739,7 @@ pub(crate) fn parse_siglevel(s: Option<&str>) -> SigLevel {
         }
     }
     if level.is_empty() {
-        SigLevel::PACKAGE | SigLevel::DATABASE_OPTIONAL
+        default_siglevel()
     } else {
         level
     }
@@ -1050,10 +1064,31 @@ include = {}
     #[test]
     fn siglevel_required_database_optional() {
         let l = parse_siglevel(Some("Required DatabaseOptional"));
+        // Packages required; databases checked, but a missing .sig is fine
+        // (pacman's own default).
         assert!(l.contains(SigLevel::PACKAGE), "{l:?}");
+        assert!(l.contains(SigLevel::DATABASE), "{l:?}");
         assert!(l.contains(SigLevel::DATABASE_OPTIONAL), "{l:?}");
-        assert!(!l.contains(SigLevel::DATABASE), "{l:?}");
         assert!(!l.contains(SigLevel::PACKAGE_OPTIONAL), "{l:?}");
+        assert_eq!(l, default_siglevel());
+        assert_eq!(parse_siglevel(None), default_siglevel());
+    }
+
+    #[test]
+    fn siglevel_optional_checks_and_tolerates_a_missing_signature() {
+        let l = parse_siglevel(Some("Optional TrustAll"));
+        assert!(l.contains(SigLevel::PACKAGE | SigLevel::PACKAGE_OPTIONAL), "{l:?}");
+        assert!(l.contains(SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL), "{l:?}");
+        assert!(l.contains(SigLevel::DATABASE_UNKNOWN_OK), "{l:?}");
+        let r = parse_siglevel(Some("Required"));
+        assert!(r.contains(SigLevel::PACKAGE | SigLevel::DATABASE), "{r:?}");
+        assert!(!r.contains(SigLevel::PACKAGE_OPTIONAL), "{r:?}");
+        assert!(!r.contains(SigLevel::DATABASE_OPTIONAL), "{r:?}");
+        let n = parse_siglevel(Some("Never"));
+        assert!(!n.contains(SigLevel::DATABASE) && !n.contains(SigLevel::PACKAGE), "{n:?}");
+        let half = parse_siglevel(Some("Required DatabaseNever"));
+        assert!(half.contains(SigLevel::PACKAGE), "{half:?}");
+        assert!(!half.contains(SigLevel::DATABASE), "{half:?}");
     }
 
     #[test]

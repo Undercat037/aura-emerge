@@ -525,10 +525,11 @@ fn ensure_empty_db(root: &Path, sync: &Path, uid: u32, repo: LocalRepo) -> io::R
         // Still refresh the sync-dir copy when missing (e.g. after a
         // pacman -Scc of /var/lib/pacman/sync).
         let sync_db = sync.join(format!("{}.db", name));
-        if fs::metadata(sync).is_ok_and(|m| m.is_dir()) && fs::symlink_metadata(&sync_db).is_err() {
-            if let Ok(bytes) = fs::read(&tar) {
-                let _ = sync_copy(sync, name, &bytes);
-            }
+        if fs::metadata(sync).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(&sync_db).is_err()
+            && let Ok(bytes) = fs::read(&tar)
+        {
+            let _ = sync_copy(sync, name, &bytes);
         }
         return Ok(());
     }
@@ -751,10 +752,12 @@ fn find_archive(dir: &Path, name: &str, ver: &str) -> Option<PathBuf> {
     let rd = fs::read_dir(dir).ok()?;
     for e in rd.flatten() {
         let s = e.file_name().to_string_lossy().into_owned();
-        if s.starts_with(&prefix) && s.contains(".pkg.tar") && !s.starts_with('.') {
-            if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                hits.push(e.path());
-            }
+        if s.starts_with(&prefix)
+            && s.contains(".pkg.tar")
+            && !s.starts_with('.')
+            && e.file_type().map(|t| t.is_file()).unwrap_or(false)
+        {
+            hits.push(e.path());
         }
     }
     if hits.len() == 1 { hits.pop() } else { None }

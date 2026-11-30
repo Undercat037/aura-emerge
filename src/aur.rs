@@ -214,7 +214,6 @@ pub(crate) fn clone_or_resolve(pkg: &str, dest_root: &Path) -> Option<(PathBuf, 
 /// Minimal `.SRCINFO` reader: sums `depends`/`makedepends`/`checkdepends`
 /// (bare + `_<current_arch>` variants) across all sections, strips version
 /// constraints (`foo>=1.2` -> `foo`), dedupes. Other arches' suffixes are
-
 pub(crate) fn srcinfo_dependencies(path: &Path, current_arch: &str) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut out = Vec::new();
@@ -286,7 +285,6 @@ pub(crate) fn srcinfo_version(path: &Path) -> Option<String> {
 /// Every `pkgname = ...` value in a `.SRCINFO` file - usually one, but
 /// several for a split package. Used by `--usepkgbuild` to record
 /// world entries after a local build (no AUR/ABS resolution step
-
 pub(crate) fn srcinfo_pkgnames(path: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(path).ok()?;
     let names: Vec<String> = text

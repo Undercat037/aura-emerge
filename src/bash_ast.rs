@@ -340,7 +340,6 @@ pub(crate) fn python_inline_exec(source: &str) -> Option<usize> {
 /// AST: `perl -e` / `perl -E` with a suspicious payload (exec, system,
 /// open network, qx, backticks). Mirrors `python_inline_exec` for the
 /// interpreter the line heuristics previously only caught inside
-
 pub(crate) fn perl_inline_exec(source: &str) -> Option<usize> {
     let tree = parse(source)?;
     let src = source.as_bytes();
@@ -663,11 +662,7 @@ fn is_suspicious_shell_c_payload(text: &str) -> bool {
         .iter()
         .filter(|m| lower.contains(*m))
         .count();
-    if len > 80 && marker_count >= 3 {
-        return true;
-    }
-
-    false
+    len > 80 && marker_count >= 3
 }
 
 const DEP_ARRAY_NAMES: &[&str] = &["depends", "makedepends", "checkdepends"];

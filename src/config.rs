@@ -92,7 +92,6 @@ pub(crate) struct Config {
 /// Reads `/etc/portage/make.conf` only. Per-user
 /// `~/.config/emerge/make.conf` is intentionally not read (root-owned
 /// system config is the single source of truth).
-
 pub(crate) fn load() -> Config {
     let mut vars: HashMap<String, BuildValue> = HashMap::new();
     let mut default_flags: Vec<String> = Vec::new();
@@ -520,7 +519,7 @@ fn valid_array_token(t: &str) -> bool {
 
 /// FEATURES is AE-only (localrepo, candy, …). Makepkg knobs live in
 /// explicit BUILDENV/OPTIONS in make.conf — no FEATURESarray mapping.
-
+///
 /// makepkg.conf that sources the system one then overrides it with
 /// this config's build vars. `None` if none are set (the common case).
 pub(crate) fn makepkg_override_conf(cfg: &Config) -> Option<String> {
@@ -575,7 +574,6 @@ pub(crate) fn makepkg_override_conf(cfg: &Config) -> Option<String> {
 
 /// Value kinds a default flag can carry. Each one is checked (and
 /// normalised) here, so a typo in make.conf is a warning, not a clap
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Val {
     /// Whole number (`--jobs 4`).
@@ -652,7 +650,6 @@ const fn valued(long: &'static str, key: &'static str, kind: Val) -> FlagSpec {
 /// Flags accepted in `EMERGE_DEFAULT_OPTS`. Only flags that change what
 /// a run does are listed; Portage options aura-emerge accepts as no-ops
 /// (`--newuse`, `--with-bdeps`, `--backtrack`, ...) are left out on
-
 static SPECS: &[FlagSpec] = &[
     // output / interaction
     sw("--ask", Some('a')),
@@ -994,7 +991,6 @@ fn parse_defaults(raw: &[String], source: &str) -> Vec<Entry> {
 /// Reads the typed command line once: returns it normalised and the
 /// set of option keys it names (longs, short clusters, aliases alike).
 ///
-
 fn scan_cli(raw: &[String]) -> (Vec<String>, HashSet<&'static str>) {
     let mut out: Vec<String> = Vec::with_capacity(raw.len());
     let mut typed: HashSet<&'static str> = HashSet::new();
@@ -1051,7 +1047,6 @@ fn scan_cli(raw: &[String]) -> (Vec<String>, HashSet<&'static str>) {
 /// Builds the argv clap will parse: `EMERGE_DEFAULT_OPTS` first, then the
 /// real command line, so an explicitly typed flag always wins.
 ///
-
 pub(crate) fn build_argv(argv: &[String], cfg: &Config) -> Vec<String> {
     let argv0 = argv.first().cloned().unwrap_or_default();
     let raw_cli: Vec<String> = argv.iter().skip(1).cloned().collect();

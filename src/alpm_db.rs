@@ -34,7 +34,7 @@ pub(crate) struct AlpmPkg {
 /// User-side handle: read-only queries. Signature verification is
 /// disabled here so libalpm never opens `/etc/pacman.d/gnupg` as a
 /// non-root process (gpg: "unsafe ownership on homedir"). Real
-
+///
 /// Why libalpm cannot be opened (broken `pacman.conf`, a missing `Include`
 /// file, …); `None` when it opens fine.
 pub(crate) fn config_error() -> Option<String> {
@@ -128,7 +128,7 @@ fn bare(name: &str) -> &str {
     name.split('/').next_back().unwrap_or(name)
 }
 
-fn join_deps<'a, I>(iter: I) -> String
+fn join_deps<I>(iter: I) -> String
 where
     I: IntoIterator,
     I::Item: std::fmt::Display,
@@ -428,7 +428,7 @@ pub(crate) struct LocalPkgDetail {
     pub files: Vec<String>,
 }
 
-fn join_list<'a, I>(iter: I) -> Vec<String>
+fn join_list<I>(iter: I) -> Vec<String>
 where
     I: IntoIterator,
     I::Item: std::fmt::Display,
@@ -647,7 +647,6 @@ fn sync_pkg<'a>(alpm: &'a Alpm, repo: Option<&str>, name: &str) -> Option<&'a Pa
 /// Full install plan for `targets` (`[repo/]name`): the targets plus
 /// whatever libalpm pulls in, deps first -- what `-Sp` printed.
 /// Prepare only, nothing is committed. NO_LOCK, so a normal user can
-
 pub(crate) fn plan_sync(
     targets: &[String],
 ) -> Result<(Vec<AlpmPkg>, Vec<crate::conflict::Conflict>), String> {
@@ -935,6 +934,7 @@ pub(crate) fn pkg_status(name: &str, new_ver: &str) -> String {
 ///   1. first sync db whose version equals the installed one;
 ///   2. else first sync db that still carries the name at any version;
 ///   3. else `"None"` (foreign / local-only)  world writes `Err/name`.
+///
 /// Multiple dbs with the same version used to collapse to `"None"`/`Err/`,
 /// which flipped correct `extra/` / `cachyos-…` prefixes to `Err/` or to a
 /// lower-priority mirror repo (e.g. a file:// `world` db) on `--regen-world`.
@@ -1095,7 +1095,6 @@ pub(crate) fn missing_optdeps(names: &[String]) -> Vec<String> {
 
 /// Sync-db search (`-Ss`).
 /// `all_repos`: false = one row per package name (first repo in conf order);
-
 pub(crate) fn search_sync(term: &str, _in_desc: bool, all_repos: bool) -> Vec<AlpmPkg> {
     if term.is_empty() {
         return Vec::new();

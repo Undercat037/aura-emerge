@@ -104,10 +104,10 @@ pub(crate) fn pkg_world_entry_from(
     // Intentional source pins (aur/abs from world or sets) always win over
     // whatever sync db currently carries the same version (e.g. chaotic-aur
     // mirroring an AUR package must not rewrite `aur/figcraft`  chaotic-…).
-    if let Some(p) = forced_prefix {
-        if p == "aur" || p == "abs" {
-            return format!("{}/{}", p, bare);
-        }
+    if let Some(p) = forced_prefix
+        && (p == "aur" || p == "abs")
+    {
+        return format!("{}/{}", p, bare);
     }
     match repos.get(bare) {
         Some(Some(repo)) if repo != "None" => {
@@ -203,7 +203,6 @@ pub(crate) fn valid_set_name(name: &str) -> bool {
 /// Where `@<name>` lives: `sets/<name>` (Portage style) or
 /// `sets/<name>.set`. Both existing at once is an error rather than a
 /// silent pick -- `@game-kit` would otherwise mean different things
-
 pub(crate) fn resolve_set_path(name: &str) -> Result<String> {
     resolve_set_path_in(SETS_DIR, name)
 }

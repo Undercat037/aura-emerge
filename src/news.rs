@@ -91,7 +91,6 @@ fn strip_tags(s: &str) -> String {
 /// Drop C0/C1 controls (and TAB/LF so fields stay one line), DEL, and
 /// common bidi/isolate overrides that can reverse or hide terminal
 /// output. Newlines in a single field would also forge multi-line
-
 fn sanitize_text(s: &str) -> String {
     // Turn line breaks into spaces *before* dropping other controls so a
     // forged "guid\nextra-guid" cannot glue into one opaque token.

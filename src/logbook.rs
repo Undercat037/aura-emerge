@@ -258,7 +258,6 @@ fn parse_duration(s: &str) -> Option<Duration> {
 /// Counts and sums a log's worth of lines, without caring where they
 /// came from -- testable on a literal string, and `--info` just hands
 /// it the file's contents. `--info` runs unprivileged, so a log with
-
 pub(crate) fn parse_stats(text: &str) -> LogStats {
     let mut stats = LogStats::default();
     for line in text.lines() {

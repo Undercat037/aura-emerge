@@ -47,7 +47,6 @@ impl MaskList {
     /// First entry matching this package, or `None`.
     ///
     /// `repo` is the actual source ("aur", "abs", an official repo
-
     pub(crate) fn find(&self, name: &str, repo: Option<&str>) -> Option<&MaskEntry> {
         let bare = name.split('/').next_back().unwrap_or(name);
         self.entries.iter().find(|e| {

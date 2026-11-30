@@ -17,7 +17,6 @@ pub(crate) const FD_OUT: i32 = 4;
 /// PATH for the helper and for hook/scriptlet children.
 /// Absolute Exec= paths in hooks do not need this, but many `.install`
 /// scriptlets and third-party hooks call bare `depmod`/`mkinitcpio`/…
-
 const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// prctl() is variadic and wants full-width args.
 const ZERO: libc::c_ulong = 0;

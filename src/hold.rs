@@ -265,7 +265,7 @@ fn held_among(hold: &[String], names: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for n in names {
         let (bare, _) = crate::mask::atom_repo(n);
-        if hold.iter().any(|h| *h == bare) && !out.contains(&bare) {
+        if hold.contains(&bare) && !out.contains(&bare) {
             out.push(bare);
         }
     }

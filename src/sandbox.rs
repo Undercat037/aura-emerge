@@ -52,7 +52,6 @@ const NET_RO_BINDS: &[&str] = &["/run/systemd/resolve", "/run/NetworkManager"];
 /// The only environment variables the sandboxed makepkg inherits
 /// (plus `LC_*`, `HOME`, `PATH` and our own `--setenv`s). Everything
 /// else -- SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, *_TOKEN, ... -- is
-
 const ENV_PASSTHROUGH: &[&str] = &[
     "LANG",
     "LANGUAGE",
@@ -92,7 +91,6 @@ fn is_real_dir(p: &Path) -> bool {
 /// Config files whose *target* lives in a directory we hide.
 ///
 /// `/etc/makepkg.conf` (and `/etc/makepkg.conf.d/*`) are often
-
 fn exposed_targets(candidates: &[PathBuf], hidden: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for c in candidates {
@@ -131,7 +129,6 @@ pub(crate) fn bwrap_available() -> bool {
 /// Per-build scratch dir, for files makepkg should read but the
 /// untrusted `prepare()`/`build()` shouldn't be able to rewrite (the
 /// fakeroot shim, the generated makepkg.conf carrying emerge.conf's
-
 pub(crate) fn scratch_dir(build_dir: &Path) -> PathBuf {
     fakeroot_shim_scratch_dir(build_dir)
 }
@@ -310,7 +307,6 @@ impl Drop for FakerootShimGuard {
 
 /// Fixes "cp: cannot preserve ownership: Invalid argument" in `package()`
 /// (confirmed with strace): `package()` runs under `fakeroot`, which looks
-
 fn fakeroot_shim_dir(build_dir: &Path, extra_dest_dirs: &[(&str, PathBuf)]) -> Option<PathBuf> {
     // Pinned: a `fakeroot` found via the caller's $PATH could be a
     // user-writable file. Only fall back to PATH if the system one is
@@ -347,7 +343,6 @@ fn fakeroot_shim_dir(build_dir: &Path, extra_dest_dirs: &[(&str, PathBuf)]) -> O
 /// Writes `<shim_dir>/fakeroot`. `shim_dir` must be our own 0700 dir
 /// (see `fakeroot_shim_scratch_dir`); the file is still created with
 /// `O_EXCL` (never follows a symlink) and moved into place with
-
 fn write_shim(shim_dir: &Path, real_fakeroot: &Path, inner_binds: &str) -> Option<()> {
     // --die-with-parent: this nested bwrap doesn't outlive the outer
     // makepkg if it's killed. --new-session: matches the outer
@@ -389,7 +384,6 @@ fn shq(path: &Path) -> String {
 
 /// A copy of the PUBLIC half of the real GnuPG home, for signature
 /// verification inside the sandbox.
-
 fn sandbox_gnupg_home(build_dir: &Path) -> Option<PathBuf> {
     let dst = fakeroot_shim_scratch_dir(build_dir).join("gnupg");
     let _ = std::fs::remove_dir_all(&dst);
@@ -649,7 +643,6 @@ fn seccomp_fd() -> Option<std::os::fd::OwnedFd> {
 ///
 /// The returned `Command` may hold a seccomp pipe fd (via
 /// `keepalive`); drop it only after the child has been spawned.
-
 pub(crate) fn sandboxed_makepkg(
     makepkg_bin: &str,
     build_dir: &Path,

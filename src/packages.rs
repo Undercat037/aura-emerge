@@ -78,20 +78,33 @@ pub(crate) fn status_colored(status: &str) -> String {
 /// Quiet by default: stdout/stderr are captured so the Gentoo-style
 /// `>>> Emerging` / `>>> Installing` lines stay readable. On failure the
 /// captured log is dumped. Live output with `--debug`, `AE_DEBUG=1`, or
-/// `--quiet-build=n`. With `--log PATH`, output is always captured into
-/// the session file (and still printed live when debug is on).
+/// `--quiet-build=n`.
+///
+/// With `--log PATH` every output line goes to the session file as it
+/// arrives (so a killed run still has it), tagged `[+12.3s #3 name]`
+/// (seconds since the start, build number, package), between a start and
+/// an end line that record which builds were running at the same time and
+/// the load and memory at that moment. A line every 30 s shows a build
+/// that is still running.
+///
+/// With parallel AUR/ABS builds (`--jobsa` above 1) live output is tagged
+/// per line too, otherwise the builds' lines interleave unreadably. A
+/// single live build keeps the terminal itself (colours, prompts).
 ///
 /// Pipes are drained on background threads while we poll: otherwise a
 /// chatty makepkg fills the ~64 KiB pipe and blocks forever, and the
 /// parent never sees exit/OOM (Jobs stays "N running" until Ctrl+C).
 fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     let logging = crate::logbook::session_active();
     let live = crate::runtime::show_build_output();
-    let capture = !live || logging;
+    let parallel = crate::runtime::get().jobsa > 1;
+    let capture = !live || logging || parallel;
+    // Live lines come from our own threads (tagged when builds overlap).
+    let stream_live = live && capture;
 
     if capture {
         cmd.stdout(Stdio::piped());
@@ -112,14 +125,94 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
     };
     let pid = child.id();
     let started = Instant::now();
+    let (id, running_now) = crate::sysinfo::build_started(label);
+
+    let log_tag = format!("#{} {}", id, label);
+    let live_prefix = if parallel {
+        let t = format!("[{}]", label);
+        let t = match id % 5 {
+            0 => t.cyan(),
+            1 => t.green(),
+            2 => t.yellow(),
+            3 => t.magenta(),
+            _ => t.blue(),
+        };
+        format!("{} ", t)
+    } else {
+        String::new()
+    };
+
+    if logging {
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let envs: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|v| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+            })
+            .collect();
+        crate::logbook::session_write_output(&format!(
+            "--- build {} start | {} | +{:.1}s | pid {} | running now: {}\n\
+             --- {}\n\
+             --- cmd: {} {}\n\
+             --- cwd: {}\n\
+             --- env set by emerge: {}\n",
+            log_tag,
+            crate::sysinfo::now_stamp(),
+            crate::sysinfo::since_start(),
+            pid,
+            running_now,
+            crate::sysinfo::snapshot(),
+            cmd.get_program().to_string_lossy(),
+            args.join(" "),
+            cmd.get_current_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "(inherited)".into()),
+            if envs.is_empty() {
+                "(none)".to_string()
+            } else {
+                envs.join(" ")
+            }
+        ));
+    }
+    if stream_live && parallel {
+        println!(
+            "{}=== started (pid {}, {} running)",
+            live_prefix, pid, running_now
+        );
+    }
 
     // Drain pipes concurrently so the child cannot block on a full pipe.
+    // Complete lines are passed on at once: to the session log, and live
+    // when asked for.
     let captured = Arc::new(Mutex::new(String::new()));
     let mut drainers = Vec::new();
     if capture {
         let spawn_drain = |mut pipe: Box<dyn Read + Send>, buf: Arc<Mutex<String>>| {
+            let log_tag = if logging { Some(log_tag.clone()) } else { None };
+            let live_prefix = if stream_live {
+                Some(live_prefix.clone())
+            } else {
+                None
+            };
             std::thread::spawn(move || {
+                let emit = |line: &str| {
+                    if let Some(t) = &log_tag {
+                        crate::logbook::session_write_output(&format!(
+                            "[+{:7.1}s {}] {}\n",
+                            crate::sysinfo::since_start(),
+                            t,
+                            line
+                        ));
+                    }
+                    if let Some(p) = &live_prefix {
+                        let _ = writeln!(std::io::stdout().lock(), "{}{}", p, line);
+                    }
+                };
                 let mut chunk = [0u8; 8192];
+                let mut pending: Vec<u8> = Vec::new();
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) => break,
@@ -127,10 +220,24 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
                             if let Ok(mut s) = buf.lock() {
                                 s.push_str(&String::from_utf8_lossy(&chunk[..n]));
                             }
+                            pending.extend_from_slice(&chunk[..n]);
+                            while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                                let line: Vec<u8> = pending.drain(..=i).collect();
+                                let text = String::from_utf8_lossy(&line[..line.len() - 1]);
+                                emit(text.trim_end_matches('\r'));
+                            }
+                            // Progress meters redraw with \r and never end a line.
+                            if pending.len() > 65_536 {
+                                emit(&String::from_utf8_lossy(&pending));
+                                pending.clear();
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
+                }
+                if !pending.is_empty() {
+                    emit(String::from_utf8_lossy(&pending).trim_end_matches('\r'));
                 }
             })
         };
@@ -142,11 +249,25 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
         }
     }
 
+    let mut last_beat = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(200));
+                if logging && last_beat.elapsed() >= Duration::from_secs(30) {
+                    last_beat = Instant::now();
+                    crate::logbook::session_write_output(&format!(
+                        "--- build {} still running after {}s | +{:.1}s | {}\n",
+                        log_tag,
+                        started.elapsed().as_secs(),
+                        crate::sysinfo::since_start(),
+                        crate::sysinfo::snapshot()
+                    ));
+                }
+            }
             Err(e) => {
+                crate::sysinfo::build_finished(id);
                 eprintln!(
                     "{} failed waiting on build for '{}': {}",
                     ">>> Error:".t_red().bold(),
@@ -161,37 +282,71 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
     for t in drainers {
         let _ = t.join();
     }
+    let still_running = crate::sysinfo::build_finished(id);
     let combined = captured.lock().map(|s| s.clone()).unwrap_or_default();
 
-    if logging && !combined.is_empty() {
-        crate::logbook::session_write_output(&format!("--- build: {} ---\n{}", label, combined));
+    let code = status.code().or_else(|| status.signal().map(|g| 128 + g));
+    let how = match (status.code(), status.signal()) {
+        (Some(c), _) => format!("exit {}", c),
+        (None, Some(sig)) => format!("killed by signal {}", sig),
+        _ => "unknown status".to_string(),
+    };
+    if logging {
+        crate::logbook::session_write_output(&format!(
+            "--- build {} end: {} | {} | {}s | +{:.1}s | still running: {} | {}\n",
+            log_tag,
+            if status.success() { "OK" } else { "FAILED" },
+            how,
+            started.elapsed().as_secs(),
+            crate::sysinfo::since_start(),
+            still_running,
+            crate::sysinfo::snapshot()
+        ));
+    }
+    if stream_live && parallel {
+        println!(
+            "{}=== {} in {}s ({} still running)",
+            live_prefix,
+            if status.success() {
+                "finished"
+            } else {
+                "FAILED"
+            },
+            started.elapsed().as_secs(),
+            still_running
+        );
+    }
+    // "signature from ... is invalid" lines: say why, once per repository.
+    if logging || stream_live {
+        let repos = repo_sig_failures(&combined);
+        if !repos.is_empty() {
+            report_sig_diagnosis(&repos, logging);
+        }
     }
     if status.success() {
-        if live && logging && !combined.is_empty() {
-            print!("{}", combined);
-            if !combined.ends_with('\n') {
-                println!();
-            }
+        if stream_live {
             note_fakeroot_noise(&combined);
         }
         return Ok(());
     }
+    // Live output was shown line by line already; otherwise dump it now.
     if !combined.trim().is_empty() {
-        eprintln!(
-            "{} build log for '{}' (re-run with {} or {} for live output):",
-            ">>>".t_yellow().bold(),
-            label,
-            "--debug".t_cyan(),
-            "AE_DEBUG=1".t_cyan()
-        );
-        eprint!("{}", combined);
-        if !combined.ends_with('\n') {
-            eprintln!();
+        if !stream_live {
+            eprintln!(
+                "{} build log for '{}' (re-run with {} or {} for live output):",
+                ">>>".t_yellow().bold(),
+                label,
+                "--debug".t_cyan(),
+                "AE_DEBUG=1".t_cyan()
+            );
+            eprint!("{}", combined);
+            if !combined.ends_with('\n') {
+                eprintln!();
+            }
         }
         note_fakeroot_noise(&combined);
     }
     // OOM-killer: SIGKILL, or 137 from a shell wrapper.
-    let code = status.code().or_else(|| status.signal().map(|g| 128 + g));
     if status.signal() == Some(9) || code == Some(137) {
         eprintln!(
             "{} OOM/SIGKILL: pid {}, exit {}, {}s",
@@ -210,6 +365,30 @@ fn run_build_cmd(mut cmd: Command, label: &str) -> Result<(), String> {
         );
     }
     Err(combined)
+}
+
+/// Checks the failing repositories' databases with gpg (see
+/// `sysinfo::sig_diagnosis`): a line on the terminal and the details in the
+/// session log, once per repository per run.
+fn report_sig_diagnosis(repos: &[String], logging: bool) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static DONE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut guard = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = guard.get_or_insert_with(HashSet::new);
+    for r in repos {
+        if !seen.insert(r.clone()) {
+            continue;
+        }
+        let d = crate::sysinfo::sig_diagnosis(r);
+        if logging {
+            crate::logbook::session_write_output(&format!(
+                "--- signature diagnosis for repo '{}': {}\n{}",
+                r, d.verdict, d.detail
+            ));
+        }
+        eprintln!("{} repo '{}': {}", ">>>".t_yellow().bold(), r, d.verdict);
+    }
 }
 
 // ── --autokeyring: repo signature errors during a build ─────────────────────
@@ -561,7 +740,7 @@ fn expand_with_deps(targets: Vec<PkgInfo>) -> Vec<PkgInfo> {
 }
 
 /// AUR RPC info → (found, missing). Missing is not a hard error.
-
+///
 /// Longest prefix of `s` that is at most `max` bytes and ends on a char
 /// boundary (search terms may contain non-ASCII, byte-slicing panics).
 fn char_safe_prefix(s: &str, max: usize) -> &str {
@@ -828,7 +1007,7 @@ pub(crate) fn print_emerge_plan(
 ///
 /// Accepted answers match Portage: empty / y / yes (case-insensitive).
 /// Anything else aborts.
-
+///
 /// Source-built glibc is a footgun: a bad build can break every dynamic
 /// binary on the system (including emerge). Warn hard and require an
 /// explicit yes before abs/aur rebuilds of these packages.
@@ -1743,7 +1922,7 @@ fn already_satisfied(name: &str) -> bool {
 /// Recursively build AUR pkg + unsatisfiable .SRCINFO deps.
 /// `building` = cycle guard; `built` = shared-dep cache. None on hard fail.
 /// edit only when is_top_level; skip_srcinfo_regen only with edit.
-
+///
 /// Regenerates `<dir>/.SRCINFO` from a just-edited PKGBUILD via
 /// `makepkg --printsrcinfo`, unless `skip_srcinfo_regen` is set.
 ///
@@ -2233,6 +2412,7 @@ fn fetch_sources_sandboxed(build_dir: &std::path::Path, pkgbase: &str, skippgp: 
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_and_build_aur(
     pkg: &str,
     build_root: &std::path::Path,
@@ -2556,12 +2736,13 @@ fn build_base_dir(name: &str) -> std::path::PathBuf {
 /// permission on its parent -- so even the owning user can hit
 /// `Permission denied`. `sudo` (used elsewhere for this class of
 /// trusted operation) is simpler than poking at permission bits first.
-
+///
 /// Install packages from the AUR by cloning their git repos directly and
 /// building through the same isolation ladder as `--abs`
 /// (`bwrap` -> unsandboxed `makepkg -si`, see `choose_build_isolation`)
 /// instead of shelling out to `aura -A`. `pkgctl` is not involved here
 /// at all -- only `--abs` ever calls it, and only for `repo clone`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn aur_install(
     pkgs: &[String],
     pretend: bool,
@@ -2591,6 +2772,7 @@ pub(crate) fn aur_install(
 }
 
 /// The AUR install proper; `aur_install` adds the `-f` tail on top.
+#[allow(clippy::too_many_arguments)]
 fn aur_install_inner(
     pkgs: &[String],
     pretend: bool,
@@ -2782,15 +2964,6 @@ fn aur_install_inner(
     all_ok.load(AtomicOrdering::Relaxed)
 }
 
-/// Upgrades every foreign (AUR-or-local) installed package newer in the
-/// AUR than what's installed -- replaces `aura -Au`. "Foreign" means
-/// `-Qm` (installed but not in a synced repo); an ABS-installed
-/// package shows up here too and is silently skipped once the AUR RPC
-/// doesn't know its name (no separate ABS-upgrade path yet).
-///
-/// `pretend` prints the would-upgrade list without touching anything
-/// (mirrors `aura -Au --dryrun`). Real runs delegate to `aur_install()`
-/// -- the same bwrap-sandboxed path as a fresh AUR install.
 // ── --devel / --check-devel: upstream drift check for -git/-hg/-svn/-bzr ───
 
 /// Whether `name` looks like an Arch "devel package" by naming
@@ -3326,6 +3499,7 @@ pub(crate) fn install_pkgarchives(
 /// arrays can't be statically resolved either does this fall back to
 /// plain unsandboxed `makepkg -si` for this one package rather than
 /// guessing at a partial dependency list.
+#[allow(clippy::too_many_arguments)]
 fn build_with_sandbox(
     build_dir: &std::path::Path,
     pkgbase: &str,
@@ -4160,7 +4334,7 @@ fn find_built_packages(
             let Some(produced) = produced else {
                 continue;
             };
-            if !wanted.iter().any(|w| *w == produced) {
+            if !wanted.contains(&produced) {
                 // Another worker's package (shared PKGDEST), not ours.
                 continue;
             }
@@ -4331,6 +4505,7 @@ fn legacy_makepkg_si(build_dir: &std::path::Path, ask: bool, oneshot: bool, skip
 /// (or, by default, the bwrap-sandboxed equivalent -- see `build_with_sandbox`).
 /// `skip_plan`: when true, the caller already printed the emerge plan and
 /// confirmed — do not print another plan or prompt (mixed abs+aur+repo).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn abs_install(
     pkgs: &[String],
     pretend: bool,
@@ -4364,6 +4539,7 @@ pub(crate) fn abs_install(
 }
 
 /// The ABS install proper; `abs_install` adds the `-f` tail on top.
+#[allow(clippy::too_many_arguments)]
 fn abs_install_inner(
     pkgs: &[String],
     pretend: bool,
@@ -4513,6 +4689,7 @@ fn abs_install_inner(
 
 /// Build one ABS package (clone → optional edit/view → makepkg → install).
 /// Safe to call from a worker thread (progress I/O is locked).
+#[allow(clippy::too_many_arguments)]
 fn abs_build_one(
     info: &PkgInfo,
     build_base: &std::path::Path,
@@ -4711,6 +4888,7 @@ fn abs_build_one(
 }
 
 /// Build ABS packages with up to `jobsa` concurrent workers.
+#[allow(clippy::too_many_arguments)]
 fn abs_build_many(
     pkg_infos: &[PkgInfo],
     build_base: &std::path::Path,
@@ -4824,6 +5002,7 @@ fn abs_build_many(
 
 /// Shared --jobsa pool for mixed abs/ + aur/ builds (both sources at once).
 /// Official-repo packages are expected to be installed already.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn source_builds_parallel(
     abs_pkgs: &[String],
     aur_pkgs: &[String],
@@ -4979,10 +5158,8 @@ pub(crate) fn source_builds_parallel(
                                 unshare_net_build,
                                 pkgbuild_view,
                             );
-                            if ok {
-                                if let Ok(mut v) = ok_abs.lock() {
-                                    v.push(format_atom(&info));
-                                }
+                            if ok && let Ok(mut v) = ok_abs.lock() {
+                                v.push(format_atom(&info));
                             }
                             ok
                         }
@@ -5153,6 +5330,7 @@ fn copy_pkgbuild_tree(src: &std::path::Path, dest: &std::path::Path) -> Result<(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pkgbuild_local_install(
     path: &std::path::Path,
     ask: bool,
@@ -5946,7 +6124,7 @@ pub(crate) fn print_system_info() {
 // @preserved-rebuild: installed deps → unsatisfied check → offer reinstall.
 
 /// "glibc>=2.38" → "glibc".
-
+///
 /// `--pkginfo PKG…` — short installed package sheet; `-v` dumps files too.
 pub(crate) fn print_pkginfo(names: &[String], verbose: bool) {
     use colored::Colorize;

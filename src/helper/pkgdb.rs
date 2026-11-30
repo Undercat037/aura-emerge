@@ -722,28 +722,30 @@ fn sysupgrade_in_with(
             prepare_and_commit(alpm, false, &mut movable)
         })();
         let _ = alpm.trans_release();
-        if (opts.aeforce || opts.aenew || opts.aekeep) && !tried && res.is_err() {
-            if !movable.is_empty() {
-                tried = true;
-                let ext = if opts.aeforce {
-                    validate::AE_FORCE_EXT
-                } else {
-                    validate::AE_PARK_EXT
-                };
-                let mut r = Ok(());
-                for f in &movable {
-                    match move_aside(f, ext) {
-                        Ok(dst) => moved.push((f.clone(), dst)),
-                        Err(e) => {
-                            r = Err(e);
-                            break;
-                        }
+        if (opts.aeforce || opts.aenew || opts.aekeep)
+            && !tried
+            && res.is_err()
+            && !movable.is_empty()
+        {
+            tried = true;
+            let ext = if opts.aeforce {
+                validate::AE_FORCE_EXT
+            } else {
+                validate::AE_PARK_EXT
+            };
+            let mut r = Ok(());
+            for f in &movable {
+                match move_aside(f, ext) {
+                    Ok(dst) => moved.push((f.clone(), dst)),
+                    Err(e) => {
+                        r = Err(e);
+                        break;
                     }
                 }
-                match r {
-                    Ok(()) => continue,
-                    Err(e) => break Err(e),
-                }
+            }
+            match r {
+                Ok(()) => continue,
+                Err(e) => break Err(e),
             }
         }
         // Surface movable conflicts so the frontend can offer AE Force.
@@ -958,30 +960,32 @@ fn install_files_in_with(
         let mut movable = Vec::new();
         let res = run_install_files(alpm, files, level, opts.replace, &mut movable);
         let _ = alpm.trans_release();
-        if (opts.aeforce || opts.aenew || opts.aekeep) && !tried && res.is_err() {
-            if !movable.is_empty() {
-                tried = true;
-                // --aeforce: old file -> `.aeforce`, the new one lands in its
-                // place. Otherwise the old one is parked until the swap below.
-                let ext = if opts.aeforce {
-                    validate::AE_FORCE_EXT
-                } else {
-                    validate::AE_PARK_EXT
-                };
-                let mut r = Ok(());
-                for f in &movable {
-                    match move_aside(f, ext) {
-                        Ok(dst) => moved.push((f.clone(), dst)),
-                        Err(e) => {
-                            r = Err(e);
-                            break;
-                        }
+        if (opts.aeforce || opts.aenew || opts.aekeep)
+            && !tried
+            && res.is_err()
+            && !movable.is_empty()
+        {
+            tried = true;
+            // --aeforce: old file -> `.aeforce`, the new one lands in its
+            // place. Otherwise the old one is parked until the swap below.
+            let ext = if opts.aeforce {
+                validate::AE_FORCE_EXT
+            } else {
+                validate::AE_PARK_EXT
+            };
+            let mut r = Ok(());
+            for f in &movable {
+                match move_aside(f, ext) {
+                    Ok(dst) => moved.push((f.clone(), dst)),
+                    Err(e) => {
+                        r = Err(e);
+                        break;
                     }
                 }
-                match r {
-                    Ok(()) => continue,
-                    Err(e) => break Err(e),
-                }
+            }
+            match r {
+                Ok(()) => continue,
+                Err(e) => break Err(e),
             }
         }
         break res;
@@ -1097,10 +1101,8 @@ fn abs_under_root(alpm: &Alpm, path: &str) -> Option<String> {
         return None;
     }
     // Must stay under the install root (or be absolute when root is "/").
-    if !root.is_empty() && root != "/" {
-        if abs != root && !abs.starts_with(&format!("{}/", root)) {
-            return None;
-        }
+    if !root.is_empty() && root != "/" && abs != root && !abs.starts_with(&format!("{}/", root)) {
+        return None;
     }
     Some(abs)
 }
@@ -1510,7 +1512,10 @@ mod tests {
 
     #[test]
     fn conf_line_keeps_one_line() {
-        assert_eq!(conf_line("/etc/a.conf", "pacnew"), "conf /etc/a.conf.pacnew");
+        assert_eq!(
+            conf_line("/etc/a.conf", "pacnew"),
+            "conf /etc/a.conf.pacnew"
+        );
         assert_eq!(conf_line("/etc/a\nb", "pacsave"), "conf /etc/a?b.pacsave");
     }
 

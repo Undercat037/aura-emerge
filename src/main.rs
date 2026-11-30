@@ -34,6 +34,7 @@ mod runtime;
 mod sandbox;
 mod security;
 mod syncdiag;
+mod sysinfo;
 mod theme;
 mod world_set;
 
@@ -375,7 +376,6 @@ AUTHOR
     Undercat037 <https://github.com/Undercat037/aura-emerge>";
 
 /// A standalone Gentoo-style emerge package manager for Arch Linux - installs from official repos, the AUR, and ABS; scans PKGBUILDs for supply-chain attack patterns before building; and runs untrusted build steps inside a bwrap sandbox.
-
 #[derive(Parser, Debug)]
 #[command(
     name = "emerge",
@@ -1306,7 +1306,7 @@ fn collect_excludes(raw: &[String]) -> HashSet<String> {
 /// `--keep-going` retry of individual packages when the batch fails.
 /// `args` is kept for call-site compatibility and is otherwise ignored
 /// -- the helper does not speak a CLI.
-
+///
 /// Portage-style unread-news heads-up (non-fatal).
 fn maybe_news_banner() {
     if let Some(n) = news::unread_count_quiet()
@@ -2162,7 +2162,7 @@ fn upgrade_selected(cli: &Cli, targets: &[String]) -> anyhow::Result<()> {
 /// the installed package's origin repo), and package.freeze /
 /// EMERGE_FREEZE. aur/abs-prefixed entries are matched in their own
 /// halves, where the source is known.
-
+///
 /// Install packages named next to `-u @world` (repo / AUR / ABS).
 /// `emerge -C` / `emerge -c atom…` / `--prune` on something the active
 /// profile asks for: Portage-style `!!!` warning (the unmerge still
@@ -2267,8 +2267,8 @@ fn install_targets_after_upgrade(cli: &Cli, targets: &[String]) -> bool {
             ok = false;
         }
     }
-    if !abs_pkgs.is_empty() {
-        if !packages::abs_install(
+    if !abs_pkgs.is_empty()
+        && !packages::abs_install(
             &abs_pkgs,
             false,
             false,
@@ -2281,9 +2281,9 @@ fn install_targets_after_upgrade(cli: &Cli, targets: &[String]) -> bool {
             cli.unshare_net_build,
             cli.pkgbuild_view,
             false,
-        ) {
-            ok = false;
-        }
+        )
+    {
+        ok = false;
     }
     ok
 }
@@ -3417,7 +3417,20 @@ fn run() -> anyhow::Result<()> {
         || std::env::var_os("AE_DEBUG")
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
-    if let Some(path) = cli.log_path.as_ref() {
+    // `--log PATH` picks the file. Without it, debug mode logs to a file of
+    // its own (see `sysinfo::default_log_path`); `--log /dev/null` turns
+    // that off.
+    let auto_log = if cli.log_path.is_none() && debug_on {
+        sysinfo::default_log_path()
+    } else {
+        None
+    };
+    let log_target: Option<std::path::PathBuf> = cli
+        .log_path
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .or(auto_log.clone());
+    if let Some(path) = log_target.as_ref() {
         let cmd_line = effective_argv
             .iter()
             .map(|s| {
@@ -3429,7 +3442,10 @@ fn run() -> anyhow::Result<()> {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        logbook::session_open(std::path::Path::new(path), &cmd_line);
+        logbook::session_open(path, &cmd_line);
+        if auto_log.is_some() {
+            eprintln!("{} debug log: {}", ">>>".t_cyan().bold(), path.display());
+        }
     }
     // --jobs (official repos) and --jobsa (AUR/ABS) both default to 1.
     let jobsr = cli.jobs.unwrap_or(1).max(1);
@@ -3457,6 +3473,12 @@ fn run() -> anyhow::Result<()> {
             .as_ref()
             .map(|s| std::path::PathBuf::from(s.trim_end_matches('/'))),
     });
+
+    // `--log`: machine and run facts under the command line.
+    sysinfo::mark_start();
+    if logbook::session_active() {
+        logbook::session_write_output(&sysinfo::report());
+    }
 
     if cli.moo {
         candy::moo();
@@ -4040,7 +4062,6 @@ fn run() -> anyhow::Result<()> {
         struct SearchAtom {
             bare: String,
             src: SearchSrc,
-            preferred_repo: Option<String>,
         }
         let mut atoms: Vec<SearchAtom> = Vec::with_capacity(target_pkgs.len());
         let mut force_aur = cli.aur;
@@ -4054,7 +4075,6 @@ fn run() -> anyhow::Result<()> {
                 atoms.push(SearchAtom {
                     bare: rest.to_string(),
                     src: SearchSrc::AurOnly,
-                    preferred_repo: None,
                 });
                 continue;
             }
@@ -4064,7 +4084,6 @@ fn run() -> anyhow::Result<()> {
                 atoms.push(SearchAtom {
                     bare: rest.to_string(),
                     src: SearchSrc::ReposOnly,
-                    preferred_repo: None,
                 });
                 continue;
             }
@@ -4082,14 +4101,12 @@ fn run() -> anyhow::Result<()> {
                 atoms.push(SearchAtom {
                     bare: name.to_string(),
                     src: SearchSrc::ReposOnly,
-                    preferred_repo: Some(repo.to_string()),
                 });
                 continue;
             }
             atoms.push(SearchAtom {
                 bare: p.clone(),
                 src: SearchSrc::Any,
-                preferred_repo: None,
             });
         }
         let search_pkgs: Vec<String> = atoms.iter().map(|a| a.bare.clone()).collect();
@@ -4168,16 +4185,9 @@ fn run() -> anyhow::Result<()> {
                 }
 
                 if let Some(p) = sync_map.get(bare) {
-                    // Prefer an exact repo pin when the atom asked for one.
-                    let repo_label = if let Some(ref want) = a.preferred_repo {
-                        if p.repo == *want {
-                            p.repo.as_str()
-                        } else {
-                            p.repo.as_str()
-                        }
-                    } else {
-                        p.repo.as_str()
-                    };
+                    // sync_map keeps one row per name, so an atom's repo pin
+                    // does not change which repo is shown here.
+                    let repo_label = p.repo.as_str();
                     println!(
                         "{:<width$}  {}  {}",
                         bare,
@@ -5377,29 +5387,29 @@ fn run() -> anyhow::Result<()> {
                         tx_size.set(None);
                         res = rootops::sysupgrade(&ignores, ae_opts, &mut show);
                     }
-                } else if msg.contains("conflicting dependencies") {
-                    if let Some(gone) = repo_conflict_unmerge_list(msg) {
-                        match packages::unmerge_blockers(&gone) {
-                            Ok(()) => {
-                                done_pkgs.set(0);
-                                nums.borrow_mut().clear();
-                                tx_size.set(None);
-                                res = rootops::sysupgrade(&ignores, ae_opts, &mut show);
-                                if res.is_err() {
-                                    eprintln!(
-                                        "{} already unmerged: {}",
-                                        ">>> Warning:".t_yellow().bold(),
-                                        gone.join(", ")
-                                    );
-                                }
+                } else if msg.contains("conflicting dependencies")
+                    && let Some(gone) = repo_conflict_unmerge_list(msg)
+                {
+                    match packages::unmerge_blockers(&gone) {
+                        Ok(()) => {
+                            done_pkgs.set(0);
+                            nums.borrow_mut().clear();
+                            tx_size.set(None);
+                            res = rootops::sysupgrade(&ignores, ae_opts, &mut show);
+                            if res.is_err() {
+                                eprintln!(
+                                    "{} already unmerged: {}",
+                                    ">>> Warning:".t_yellow().bold(),
+                                    gone.join(", ")
+                                );
                             }
-                            Err(e) => {
-                                progress::status_break();
-                                let m = e.strip_prefix("helper refused: ").unwrap_or(e.as_str());
-                                eprintln!("{} {}", ">>> Error:".t_red().bold(), m);
-                                progress::status_resume();
-                                res = Err(e);
-                            }
+                        }
+                        Err(e) => {
+                            progress::status_break();
+                            let m = e.strip_prefix("helper refused: ").unwrap_or(e.as_str());
+                            eprintln!("{} {}", ">>> Error:".t_red().bold(), m);
+                            progress::status_resume();
+                            res = Err(e);
                         }
                     }
                 }
@@ -6068,15 +6078,15 @@ fn run() -> anyhow::Result<()> {
 
             let abs_infos: Vec<PkgInfo> = abs_pkgs
                 .iter()
-                .filter_map(|bare| {
+                .map(|bare| {
                     let version = packages::abs_get_version(bare);
                     let status = packages::pkg_status(bare, &version);
-                    Some(PkgInfo {
+                    PkgInfo {
                         name: bare.clone(),
                         version,
                         repo: "abs".to_string(),
                         status,
-                    })
+                    }
                 })
                 .collect();
             // Blockers of the ABS packages (their .SRCINFO), checked against

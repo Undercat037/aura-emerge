@@ -730,8 +730,8 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--aelist` | List files left by AE Force (`.aenew` / `.aeforce` / `.aepark`) |
 | `--aeclean [new\|old\|park\|all]` | Remove AE Force files after a prompt (no argument = `all`) |
 | `--ignore-default-opts` | Ignore `EMERGE_DEFAULT_OPTS` from make.conf for this run |
-| `--debug` | Show makepkg/compiler output live (also `AE_DEBUG=1`); hidden by default to keep the `>>>` lines readable, and when a build fails the saved log is still printed |
-| `--log <PATH>` | Write a session log (command, emerge.log lines, full build output) for bug reports — no `| tee` needed; append-only: existing content is never truncated or overwritten |
+| `--debug` | Show makepkg/compiler output live (also `AE_DEBUG=1`); hidden by default to keep the `>>>` lines readable; by default, logs are written to `~/.local/state/aura-emerge/logs/` |
+| `--log <PATH>` | Write a session log (command, emerge.log lines, full build output) + system info; custom path for log |
 | `-B` / `--buildpkgonly` | Archives only, no install (official => CacheDir; AUR/ABS/local => build) |
 | `-f` / `--fetchonly` | Download only, the whole dependency tree: official => archives in CacheDir (with dependencies); AUR/ABS => clone + sources verified in the sandbox (`makepkg --verifysource`, into SRCDEST), for the package and its AUR/ABS dependencies, official dependencies as archives. No build, no install |
 | `--outdistfiles <DIR>` | With `-B`/`-f`: copy the archives (with dependencies) into DIR; AUR/ABS checkouts are linked there |

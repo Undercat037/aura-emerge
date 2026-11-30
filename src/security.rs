@@ -478,7 +478,7 @@ pub(crate) fn decompress_pipe_shell_line(line: &str) -> bool {
 /// never see the `-O` at all (the old "tar -xO" entry was dead against
 /// the lowercased line and hid the whole tar branch).
 fn tar_stage_writes_to_stdout(stage: &str) -> bool {
-    let mut tokens = stage.trim().split_whitespace();
+    let mut tokens = stage.split_whitespace();
     let mut prog = tokens.next().unwrap_or("");
     if matches!(prog, "sudo" | "env" | "nohup") {
         prog = tokens.find(|t: &&str| !t.starts_with('-')).unwrap_or("");
@@ -2361,11 +2361,12 @@ fn display_name(s: &str) -> String {
         .collect()
 }
 
+/// Files found in a support directory and the findings for what was skipped.
+type SupportWalk = (Vec<(String, std::path::PathBuf)>, Vec<(String, Finding)>);
+
 /// Regular files two levels deep (no `.git`), plus findings for
 /// symlinks that leave the directory. Labels are display-safe.
-fn walk_support_dir(
-    root: &std::path::Path,
-) -> (Vec<(String, std::path::PathBuf)>, Vec<(String, Finding)>) {
+fn walk_support_dir(root: &std::path::Path) -> SupportWalk {
     let mut files = Vec::new();
     let mut notes = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
@@ -3133,7 +3134,7 @@ fn audit_tarball(path: &std::path::Path) -> Result<Vec<PkgAuditFinding>, String>
         if name.is_empty() || name == "." {
             continue;
         }
-        let mode = vline.trim().split_whitespace().next().unwrap_or("");
+        let mode = vline.split_whitespace().next().unwrap_or("");
         let path_for_match = normalize_pkg_path(name);
 
         if name.split('/').any(|seg| seg == "..") {

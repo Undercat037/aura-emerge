@@ -105,7 +105,6 @@ fn load_1min() -> Option<f32> {
 /// Called by a build worker before it starts a job. Returns at once
 /// without `--load-average`. With it, a new build waits while the load
 /// is above the limit - but never when nothing else is running (as in
-
 pub(crate) fn acquire_job_slot() -> JobSlot {
     let Some(limit) = get().load_average else {
         return JobSlot(false);
