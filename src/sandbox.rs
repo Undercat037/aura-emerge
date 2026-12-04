@@ -492,6 +492,11 @@ const BPF_AND: u16 = 0x50;
 // seccomp_data offsets / return values (linux/seccomp.h).
 const SECCOMP_RET_ALLOW: u32 = 0x7fff0000;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+/// What the "probe-able" syscalls answer: a plain `EPERM`, so a tool that
+/// tries them (io_uring in libuv, `bpf` in a test suite) falls back
+/// instead of dying of SIGSYS in the middle of a build.
+const SECCOMP_RET_EPERM: u32 = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
 const SECCOMP_DATA_NR: u32 = 0;
 const SECCOMP_DATA_ARCH: u32 = 4;
 // AUDIT_ARCH_* — only the host arch is accepted; others kill.
@@ -534,10 +539,9 @@ fn denied_syscalls() -> &'static [u32] {
         libc::SYS_acct as u32,
         libc::SYS_settimeofday as u32,
         libc::SYS_clock_settime as u32,
-        libc::SYS_perf_event_open as u32,
-        libc::SYS_userfaultfd as u32,
-        // `bpf` left allowed: nested bwrap / toolchains may probe it;
-        // not worth SIGSYS risk for the current threat model.
+        // pidfd_getfd copies a file descriptor out of another process
+        // under ptrace's access rules: denied together with ptrace.
+        libc::SYS_pidfd_getfd as u32,
     ]
 }
 
@@ -559,8 +563,7 @@ fn denied_syscalls() -> &'static [u32] {
         libc::SYS_acct as u32,
         libc::SYS_settimeofday as u32,
         libc::SYS_clock_settime as u32,
-        libc::SYS_perf_event_open as u32,
-        libc::SYS_userfaultfd as u32,
+        libc::SYS_pidfd_getfd as u32,
     ]
 }
 
@@ -569,15 +572,50 @@ fn denied_syscalls() -> &'static [u32] {
     &[]
 }
 
+/// Denied with `EPERM` rather than SIGSYS: kernel attack surface that a
+/// build does not need, but that tools probe for and handle failing.
+///
+/// * `bpf`, `perf_event_open`, `userfaultfd`: unprivileged use is the
+///   classic route to kernel bugs.
+/// * `io_uring_*`: a large and often exploited interface; libuv and
+///   liburing users fall back to plain syscalls when it fails.
+/// * `keyctl`, `add_key`, `request_key`: the kernel keyring is shared
+///   across the sandbox boundary (session keyrings), nothing to build.
+/// * `syslog`: reading the kernel log.
+///
+/// `mount`, `umount2` and `pivot_root` stay allowed (see above): without
+/// capabilities they fail in the sandbox itself, and the nested bwrap of
+/// the fakeroot shim needs them inside its own user namespace.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn errno_syscalls() -> &'static [u32] {
+    &[
+        libc::SYS_bpf as u32,
+        libc::SYS_perf_event_open as u32,
+        libc::SYS_userfaultfd as u32,
+        libc::SYS_io_uring_setup as u32,
+        libc::SYS_io_uring_enter as u32,
+        libc::SYS_io_uring_register as u32,
+        libc::SYS_keyctl as u32,
+        libc::SYS_add_key as u32,
+        libc::SYS_request_key as u32,
+        libc::SYS_syslog as u32,
+    ]
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn errno_syscalls() -> &'static [u32] {
+    &[]
+}
+
 fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     SockFilter { code, jt, jf, k }
 }
 
 /// Berkeley Packet Filter program for bwrap `--seccomp FD`:
-/// validate arch  kill denied syscalls  ALLOW everything else.
-fn seccomp_filter_bytes() -> Vec<u8> {
-    let denied = denied_syscalls();
-    let mut f: Vec<SockFilter> = Vec::with_capacity(denied.len() + 6);
+/// validate arch  kill denied syscalls  EPERM for the probe-able ones
+/// ALLOW everything else.
+fn seccomp_program(denied: &[u32], eperm: &[u32]) -> Vec<SockFilter> {
+    let mut f: Vec<SockFilter> = Vec::with_capacity(denied.len() * 2 + eperm.len() * 2 + 6);
     // A = arch
     f.push(bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, SECCOMP_DATA_ARCH));
     // if arch != host  kill
@@ -596,8 +634,16 @@ fn seccomp_filter_bytes() -> Vec<u8> {
         f.push(bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr));
         f.push(bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS));
     }
+    for &nr in eperm {
+        f.push(bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr));
+        f.push(bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_EPERM));
+    }
     f.push(bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW));
+    f
+}
 
+fn seccomp_filter_bytes() -> Vec<u8> {
+    let f = seccomp_program(denied_syscalls(), errno_syscalls());
     let mut bytes = Vec::with_capacity(f.len() * 8);
     for ins in f {
         bytes.extend_from_slice(&ins.code.to_ne_bytes());
@@ -663,12 +709,11 @@ pub(crate) fn sandboxed_makepkg(
         cmd.arg("--share-net");
     }
     // Untrusted PKGBUILD code has no business holding any capability, so
-    // strip them all; `net: false` gets CAP_NET_ADMIN back just for
-    // bringing up `lo` below.
+    // strip them all. Nothing is added back, not even for `net: false`:
+    // a kept capability makes the nested `bwrap` that the fakeroot shim
+    // starts fail ("Unexpected capabilities but not setuid"). bwrap brings
+    // up `lo` in a new network namespace by itself.
     cmd.args(["--cap-drop", "ALL"]);
-    if !net {
-        cmd.args(["--cap-add", "CAP_NET_ADMIN"]);
-    }
     // Seccomp denylist (ptrace, kexec, module load, mount, …). Best-effort:
     // if the pipe cannot be built the sandbox still runs without it.
     if let Some(fd) = seccomp_fd() {
@@ -737,6 +782,13 @@ pub(crate) fn sandboxed_makepkg(
             }
         }
     }
+    // ...and the PKGBUILD frozen too, so a build step cannot rewrite what
+    // was scanned. Not with pkgver(): makepkg rewrites pkgver= in place.
+    let pkgbuild = build_dir.join("PKGBUILD");
+    if pkgbuild.is_file() && !pkgbuild_has_pkgver_fn(&pkgbuild) {
+        let s = pkgbuild.to_string_lossy().to_string();
+        cmd.args(["--ro-bind", &s, &s]);
+    }
     // Any configured PKGDEST/SRCDEST/SRCPKGDEST/BUILDDIR outside
     // build_dir gets its own writable bind + env var (best-effort
     // created first, since it may not exist yet).
@@ -749,6 +801,17 @@ pub(crate) fn sandboxed_makepkg(
     // Isolated, empty $HOME -- overrides what the "/" ro-bind exposes here.
     cmd.args(["--tmpfs", &fake_home_s]);
     cmd.args(["--setenv", "HOME", &fake_home_s]);
+
+    // ccache / sccache, when the user turned them on: a persistent cache
+    // per source (aur, abs, local), see ccache.rs.
+    let cache = crate::ccache::compiler_cache(build_dir);
+    for p in &cache.rw_binds {
+        let s = p.to_string_lossy().to_string();
+        cmd.args(["--bind", &s, &s]);
+    }
+    for (k, v) in &cache.env {
+        cmd.args(["--setenv", k, v]);
+    }
 
     // Environment allowlist (see ENV_PASSTHROUGH).
     for key in ENV_PASSTHROUGH {
@@ -813,27 +876,44 @@ pub(crate) fn sandboxed_makepkg(
 
     cmd.args(["--chdir", &build_dir_s]);
     cmd.arg("--");
-    if net {
-        cmd.arg(makepkg_bin);
-        cmd.args(caller_args);
-    } else {
-        // With `net: false` the namespace's own `lo` starts DOWN. Some
-        // fakeroot builds use TCP-loopback IPC, which needs it. Bring it
-        // up first -- loopback only, still no outside route. "$0" "$@"
-
-        cmd.arg("/bin/sh");
-        cmd.args([
-            "-c",
-            "ip link set lo up >/dev/null 2>&1; exec \"$0\" \"$@\"",
-        ]);
-        cmd.arg(makepkg_bin);
-        cmd.args(caller_args);
-    }
+    cmd.arg(makepkg_bin);
+    cmd.args(caller_args);
     cmd
+}
+
+/// True if the PKGBUILD defines `pkgver()` (makepkg then edits the file).
+/// Unreadable file counts as yes: stay writable rather than break a build.
+fn pkgbuild_has_pkgver_fn(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        let l = l.strip_prefix("function").map_or(l, str::trim_start);
+        l.strip_prefix("pkgver")
+            .is_some_and(|r| r.trim_start().starts_with('('))
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pkgver_fn_is_found_in_both_spellings() {
+        let d = std::env::temp_dir().join(format!("ae-pkgver-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("PKGBUILD");
+        for (body, want) in [
+            ("pkgname=a\npkgver=1\n", false),
+            ("pkgname=a\npkgver() {\n  echo 1\n}\n", true),
+            ("function pkgver ( ) {\n  echo 1\n}\n", true),
+            ("# pkgver() later\npkgver=2\n", false),
+        ] {
+            std::fs::write(&f, body).unwrap();
+            assert_eq!(super::pkgbuild_has_pkgver_fn(&f), want, "{body}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
@@ -924,6 +1004,148 @@ mod tests {
                 .starts_with("#!/bin/sh")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Runs a classic-BPF seccomp program for one `(arch, nr)`, enough of
+    /// the instruction set for what `seccomp_program` emits.
+    fn run_filter(prog: &[SockFilter], arch: u32, nr: u32) -> u32 {
+        let (mut a, mut pc) = (0u32, 0usize);
+        loop {
+            let i = prog[pc];
+            pc += 1;
+            match i.code {
+                c if c == BPF_LD | BPF_W | BPF_ABS => {
+                    a = match i.k {
+                        SECCOMP_DATA_NR => nr,
+                        SECCOMP_DATA_ARCH => arch,
+                        k => panic!("unexpected load at {k}"),
+                    };
+                }
+                c if c == BPF_ALU | BPF_AND | BPF_K => a &= i.k,
+                c if c == BPF_JMP | BPF_JEQ | BPF_K => {
+                    let step = if a == i.k { i.jt } else { i.jf };
+                    pc += step as usize;
+                }
+                c if c == BPF_RET | BPF_K => return i.k,
+                c => panic!("unexpected opcode {c:#x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn filter_kills_denies_with_eperm_and_allows_the_rest() {
+        let prog = seccomp_program(denied_syscalls(), errno_syscalls());
+        let run = |nr: i64| run_filter(&prog, SECCOMP_AUDIT_ARCH, nr as u32);
+        // Ordinary build syscalls pass.
+        for nr in [
+            libc::SYS_read,
+            libc::SYS_openat,
+            libc::SYS_execve,
+            libc::SYS_clone,
+        ] {
+            assert_eq!(run(nr), SECCOMP_RET_ALLOW, "syscall {nr}");
+        }
+        // The nested bwrap of the fakeroot shim still has what it needs.
+        for nr in [libc::SYS_mount, libc::SYS_umount2, libc::SYS_pivot_root] {
+            assert_eq!(run(nr), SECCOMP_RET_ALLOW, "syscall {nr}");
+        }
+        // Never legitimate: the process dies.
+        for nr in [
+            libc::SYS_ptrace,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_init_module,
+        ] {
+            assert_eq!(run(nr), SECCOMP_RET_KILL_PROCESS, "syscall {nr}");
+        }
+        // Probe-able: a plain EPERM.
+        for nr in [
+            libc::SYS_bpf,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+            libc::SYS_perf_event_open,
+            libc::SYS_userfaultfd,
+            libc::SYS_keyctl,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_syslog,
+        ] {
+            assert_eq!(
+                run(nr),
+                SECCOMP_RET_ERRNO | libc::EPERM as u32,
+                "syscall {nr}"
+            );
+        }
+        // Another ABI than the host's is killed outright.
+        assert_eq!(
+            run_filter(
+                &prog,
+                SECCOMP_AUDIT_ARCH ^ 0x4000_0000,
+                libc::SYS_read as u32
+            ),
+            SECCOMP_RET_KILL_PROCESS
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_x32_bit_does_not_get_a_denied_call_through() {
+        let prog = seccomp_program(denied_syscalls(), errno_syscalls());
+        let x32 = 0x4000_0000u32;
+        assert_eq!(
+            run_filter(&prog, SECCOMP_AUDIT_ARCH, x32 | libc::SYS_bpf as u32),
+            SECCOMP_RET_EPERM
+        );
+        assert_eq!(
+            run_filter(&prog, SECCOMP_AUDIT_ARCH, x32 | libc::SYS_ptrace as u32),
+            SECCOMP_RET_KILL_PROCESS
+        );
+    }
+
+    #[test]
+    fn a_denied_syscall_is_in_one_list_only() {
+        for nr in errno_syscalls() {
+            assert!(!denied_syscalls().contains(nr), "syscall {nr} is in both");
+        }
+    }
+
+    #[test]
+    fn net_off_build_has_only_loopback_and_nested_bwrap_works() {
+        // Needs bwrap with user namespaces, fakeroot and ip; skipped where
+        // the machine cannot run them.
+        let tools = [BWRAP_BIN, "/usr/bin/fakeroot", "/usr/bin/ip"];
+        if !tools.iter().all(|t| Path::new(t).exists()) {
+            return;
+        }
+        let probe = Command::new(BWRAP_BIN)
+            .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
+            .status();
+        if !matches!(probe, Ok(s) if s.success()) {
+            return;
+        }
+        let dir = temp("nonet");
+        // `fakeroot -- true` goes through the shim, i.e. a nested bwrap.
+        let script = "fakeroot -- true || exit 3; ip -o addr show | awk '{print $2, $4}'";
+        let out = sandboxed_makepkg("/bin/sh", &dir, &["-c", script], None, &[], &[], false)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "status {:?}, stdout {:?}, stderr {:?}",
+            out.status.code(),
+            text,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("lo 127.0.0.1/8"),
+            "loopback is not up: {text:?}"
+        );
+        assert!(
+            text.lines().all(|l| l.starts_with("lo ")),
+            "an interface besides lo: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

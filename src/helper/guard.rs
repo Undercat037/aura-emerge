@@ -241,6 +241,23 @@ fn ensure_std_fds() -> Result<(), GuardError> {
     Ok(())
 }
 
+/// `aura-emerge/<ver> (Linux <arch>) libalpm/<ver>`, the shape pacman uses.
+fn user_agent_from(app: &str, arch: &str, alpm_ver: &str) -> String {
+    format!("aura-emerge/{} (Linux {}) libalpm/{}", app, arch, alpm_ver)
+}
+
+/// libalpm reads its HTTP User-Agent only from `HTTP_USER_AGENT`, and the
+/// environment is wiped below. Without one a mirror behind a firewall
+/// (mirror.krfoss.org, say) answers 403 with an HTML page, and the next
+/// mirrors then fail with 416 on the leftover partial file.
+pub(crate) fn user_agent() -> String {
+    user_agent_from(
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        alpm::version(),
+    )
+}
+
 /// Drops everything inherited; nothing from the user's env is trusted.
 fn clean_env() {
     let keys: Vec<_> = std::env::vars_os().map(|(k, _)| k).collect();
@@ -255,6 +272,8 @@ fn clean_env() {
     unsafe { std::env::set_var("LC_ALL", "C") };
     // Hooks/scriptlets that touch $HOME (gpg, user unit paths, …).
     unsafe { std::env::set_var("HOME", "/root") };
+    // Ours, never the caller's: see `user_agent`.
+    unsafe { std::env::set_var("HTTP_USER_AGENT", user_agent()) };
 }
 
 /// Closes every fd >= `min`.
@@ -297,6 +316,18 @@ fn is_channel(fd: i32) -> bool {
 // and would break parallel tests, so only the pure checks are tested.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_agent_reads_like_pacmans() {
+        assert_eq!(
+            super::user_agent_from("3.0.44-beta", "x86_64", "16.0.1"),
+            "aura-emerge/3.0.44-beta (Linux x86_64) libalpm/16.0.1"
+        );
+        // What really goes out is one clean printable-ASCII header value.
+        let ua = super::user_agent();
+        assert!(ua.starts_with("aura-emerge/") && ua.contains(" libalpm/"));
+        assert!(ua.chars().all(|c| c.is_ascii_graphic() || c == ' '));
+    }
+
     use super::*;
 
     fn euid() -> u32 {

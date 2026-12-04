@@ -15,6 +15,7 @@ mod alpm_db;
 mod aur;
 mod bash_ast;
 mod candy;
+mod ccache;
 mod config;
 mod conflict;
 mod helper;
@@ -134,8 +135,9 @@ WORLD.SET AND @world
     touched. Point world at a synced dotfiles repo and run this on a
     freshly installed machine to pull in the whole package set in one shot.
 
-    emerge -u @world (or plain emerge -u) -- upgrade. Upgrades everything
-    already installed (official repos + AUR). Does not read world.
+    emerge -u @world -- upgrade. Upgrades everything already installed
+    (official repos + AUR). Does not read world. A bare `emerge -u` names
+    nothing to upgrade and prints this usage, as Portage does.
 
     emerge --sync -- just refreshes the databases, independent of the above.
 
@@ -273,12 +275,13 @@ EXAMPLES
                                      through the normal scanner+sandbox path
     emerge --batchinstall list.txt  Install every package atom listed in
                                      list.txt, one per line
-    emerge -u --exclude linux --keep-going  Upgrade everything except one
-                                     package, without stopping the batch
-                                     on the first build failure
+    emerge -u @world --exclude linux --keep-going
+                                     Upgrade everything except one package,
+                                     without stopping the batch on the first
+                                     build failure
     emerge --revdep-rebuild         Find + fix binaries linking against a
                                      library that no longer exists
-    emerge -u --devel               Upgrade, and also rebuild installed
+    emerge -u @world --devel        Upgrade, and also rebuild installed
                                      -git/-hg/-svn/-bzr packages whose
                                      upstream has moved
     emerge --check-devel            Report which -git/-hg/-svn/-bzr
@@ -1723,10 +1726,12 @@ pub(crate) fn repo_install_landed_opts(
         }
         let mut res = rootops::install_ex(&targets, needed, buildpkgonly, nodeps, &mut on_event);
         // An installed package blocks the new one (`quickshell` vs
-        // `noctalia-qs`): list it like Portage does, ask once, then run the
-        // same transaction again with the installed side unmerged. Retrying
-        // one package at a time cannot change a blocker, so after this
-        // the chunk either lands or is reported as failed.
+        // `noctalia-qs`): list it like Portage does, ask once (Enter = No),
+        // then run the same transaction again with the installed side
+        // approved for removal *inside* it: if the install fails, nothing
+        // was removed. Retrying one package at a time cannot change a
+        // blocker, so after this the chunk either lands or is reported
+        // as failed.
         let mut blocked = false;
         let mut retried = false;
         let conflict_msg = res
@@ -1738,8 +1743,9 @@ pub(crate) fn repo_install_landed_opts(
             blocked = true;
             if let Some(gone) = repo_conflict_unmerge_list(&msg) {
                 retried = true;
-                res = match packages::unmerge_blockers(&gone) {
-                    Ok(()) => {
+                let in_world = world_set::world_installed_snapshot();
+                res = match packages::approve_blockers(&gone, &[]) {
+                    Ok(approved) => {
                         let r = rootops::install_ex(
                             &targets,
                             needed,
@@ -1747,12 +1753,8 @@ pub(crate) fn repo_install_landed_opts(
                             nodeps,
                             &mut on_event,
                         );
-                        if r.is_err() {
-                            eprintln!(
-                                "{} already unmerged: {}",
-                                ">>> Warning:".t_yellow().bold(),
-                                gone.join(", ")
-                            );
+                        if r.is_ok() {
+                            packages::note_blockers_removed(&approved, &in_world);
                         }
                         r
                     }
@@ -1928,11 +1930,57 @@ pub(crate) fn repo_install_landed_opts(
     (ok, landed)
 }
 
+/// `replaces=`: the plan above lists them; this asks once (always, since
+/// installed packages go away; Enter and end of input mean No) and
+/// approves their removal inside the upgrade transaction. Returns the
+/// installed names approved (protected ones are left out) and the
+/// `repo/name` of the replacers shown in the plan: the helper applies a
+/// replacement only for such a pair, so a same-named package of another
+/// repo is never installed in its place.
+fn approve_replaces(replaces: &[crate::alpm_db::Replace]) -> (Vec<String>, Vec<String>) {
+    if replaces.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    print!(
+        "{} Would you like to replace the {} package(s) marked 'replaces' above? [{}/{}] ",
+        ">>>".t_yellow().bold(),
+        replaces.len(),
+        "y".bold(),
+        "N".bold()
+    );
+    let _ = io::stdout().flush();
+    if !matches!(
+        read_line_raw().trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ) {
+        println!(
+            "{} Not replacing them; upgrading the rest.",
+            ">>>".t_yellow().bold()
+        );
+        return (Vec::new(), Vec::new());
+    }
+    let olds: Vec<String> = replaces.iter().map(|r| r.old.clone()).collect();
+    let replacers: Vec<String> = replaces
+        .iter()
+        .map(|r| format!("{}/{}", r.repo, r.new))
+        .collect();
+    match packages::approve_blockers(&olds, &replacers) {
+        Ok(approved) => (approved, replacers),
+        Err(e) => {
+            let m = e.strip_prefix("helper refused: ").unwrap_or(e.as_str());
+            eprintln!("{} {}", ">>> Error:".t_red().bold(), m);
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
 /// `msg` is the helper's `conflicting dependencies: new [ver] vs old [ver]`
 /// line. Prints the `[ebuild]` / `[conflict]` list and asks whether the
-/// installed side may be unmerged (always asked; they go with `-Rdd`, and
-/// the packages that need them are listed first). Returns the packages that will be unmerged, or `None`
-/// when the install has to stop: hard blocker, nothing readable, or "No".
+/// installed side may be unmerged (always asked, Enter = No; the packages
+/// that need them are listed first). Returns the packages that will be
+/// unmerged, or `None` when the install has to stop: hard blocker,
+/// nothing readable, or "No". The removal itself happens inside the
+/// retried install transaction (`packages::approve_blockers`).
 fn repo_conflict_unmerge_list(msg: &str) -> Option<Vec<String>> {
     progress::status_break();
     let msg = msg.strip_prefix("helper refused: ").unwrap_or(msg);
@@ -2288,6 +2336,68 @@ fn install_targets_after_upgrade(cli: &Cli, targets: &[String]) -> bool {
     ok
 }
 
+/// Gentoo flags accepted for compatibility that do nothing.
+const DUMMY_FLAGS: &[(&str, Option<char>)] = &[
+    ("--newuse", Some('N')),
+    ("--emptytree", Some('e')),
+    ("--verbose-conflicts", None),
+    ("--noconfmem", None),
+    ("--columns", None),
+    ("--complete-graph", None),
+    ("--changed-use", None),
+    ("--backtrack", None),
+    ("--changelog", Some('l')),
+    ("--newrepo", None),
+    ("--reinstall", None),
+    ("--with-bdeps", None),
+    ("--alert", Some('A')),
+    ("--quiet", Some('q')),
+];
+
+/// Dummy flags typed on the command line (not from make.conf), as typed,
+/// once each, in argv order.
+fn dummy_flags_in(argv: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in argv.iter().skip(1) {
+        if token == "--" {
+            break;
+        }
+        let mut hits: Vec<String> = Vec::new();
+        if let Some(long) = token.strip_prefix("--") {
+            let base = format!("--{}", long.split('=').next().unwrap_or(long));
+            if DUMMY_FLAGS.iter().any(|(l, _)| *l == base) {
+                hits.push(base);
+            }
+        } else if token.starts_with('-') && token.len() > 1 {
+            for c in token.chars().skip(1) {
+                if DUMMY_FLAGS.iter().any(|(_, s)| *s == Some(c)) {
+                    hits.push(format!("-{c}"));
+                }
+            }
+        }
+        for h in hits {
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+    }
+    out
+}
+
+/// `>>> Flags: -N, --emptytree are dummy - ignored`
+fn note_dummy_flags(argv: &[String]) {
+    let flags = dummy_flags_in(argv);
+    if flags.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{} Flags: {} {} dummy - ignored",
+        ">>>".t_yellow().bold(),
+        flags.join(", "),
+        if flags.len() == 1 { "is" } else { "are" }
+    );
+}
+
 fn upgrade_ignores() -> Vec<String> {
     let mut names: Vec<String> = runtime::get().exclude.iter().cloned().collect();
 
@@ -2301,8 +2411,8 @@ fn upgrade_ignores() -> Vec<String> {
         let pins = world_set::world_origin_pins();
         let repos = world_set::get_pkg_repos_batch(&installed);
         for name in installed {
-            // One-time UNMASK releases the hold for this run.
-            if mask::find(&name, None).is_some() && !mask::env_unmask_matches(&name, None) {
+            // package.unmask / one-time UNMASK release the hold.
+            if mask::user_mask_holds(&name, None) {
                 names.push(name);
                 continue;
             }
@@ -2328,9 +2438,7 @@ fn upgrade_ignores() -> Vec<String> {
                 if repo == "aur" || repo == "abs" || repo == "local" {
                     continue;
                 }
-                if mask::find(&name, Some(repo.as_str())).is_some()
-                    && !mask::env_unmask_matches(&name, Some(repo.as_str()))
-                {
+                if mask::user_mask_holds(&name, Some(repo.as_str())) {
                     names.push(name);
                 }
             }
@@ -2722,6 +2830,11 @@ fn drop_provided(targets: Vec<String>, all: bool, set_members: &HashSet<String>)
 /// Reconstructs the argv-equivalent of the current invocation for
 /// `--resume`. Excludes --pretend/--ask/--resume/--skipfirst (how to
 /// run it, not what it is).
+/// `-u` with no package, no set and no `@world`.
+fn is_bare_update(no_targets: bool, has_world: bool) -> bool {
+    no_targets && !has_world
+}
+
 fn build_resume_args(cli: &Cli, target_pkgs: &[String], has_world: bool) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     if cli.update {
@@ -3128,36 +3241,59 @@ fn run_cmd(prog: &str, args: &[&str], packages: &[String]) -> bool {
 /// Rust's `Stdin` (which over-reads its own buffer) -- a spawned child
 /// (a package tool) inheriting stdin needs its own interactive read right
 /// after, and any over-read bytes would be lost to it.
+///
+/// `None` = end of input with nothing read (closed or exhausted stdin),
+/// as opposed to `Some("")` for a bare Enter. A prompt whose default is
+/// Yes must not take a closed stdin for an answer.
 #[cfg(unix)]
-pub(crate) fn read_line_raw() -> String {
+pub(crate) fn read_line_opt() -> Option<String> {
     use std::os::unix::io::FromRawFd;
     // SAFETY: fd 0 is always open; we forget the File so Drop does not close it.
     let mut file = unsafe { std::fs::File::from_raw_fd(0) };
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
+    let mut ended = false;
     loop {
         match std::io::Read::read(&mut file, &mut byte) {
-            Ok(0) => break, // EOF
+            Ok(0) => {
+                ended = true; // EOF
+                break;
+            }
             Ok(_) => {
                 if byte[0] == b'\n' {
                     break;
                 }
                 line.push(byte[0]);
             }
-            Err(_) => break,
+            Err(_) => {
+                ended = true;
+                break;
+            }
         }
     }
     std::mem::forget(file); // don't close fd 0 out from under the process
-    String::from_utf8_lossy(&line)
-        .trim_end_matches('\r')
-        .to_string()
+    if ended && line.is_empty() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&line)
+            .trim_end_matches('\r')
+            .to_string(),
+    )
 }
 
 #[cfg(not(unix))]
-pub(crate) fn read_line_raw() -> String {
+pub(crate) fn read_line_opt() -> Option<String> {
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).ok();
-    line.trim_end().to_string()
+    match io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end().to_string()),
+    }
+}
+
+/// `read_line_opt` with end of input as an empty line.
+pub(crate) fn read_line_raw() -> String {
+    read_line_opt().unwrap_or_default()
 }
 
 /// `--undo` is destructive either way (it removes or reinstalls real
@@ -3396,6 +3532,7 @@ fn run() -> anyhow::Result<()> {
         cli.oneshot = true;
     }
     enforce_action_priority(&cli, &effective_argv);
+    note_dummy_flags(&argv);
 
     // Everything read from deep inside the build path lands here once.
     // --color=y|n|auto: `auto` leaves `colored` to its own tty/NO_COLOR check.
@@ -5102,10 +5239,17 @@ fn run() -> anyhow::Result<()> {
     // Equivalent to Gentoo's `emerge -u @world`: upgrades everything
     // already installed (official repos + AUR), it does not consult
     // world at all. For -Syy use `--sync --refresh`.
-    // 3. Upgrade: -u alone / -u @world = full system; -u pkg… = only those.
+    // 3. Upgrade: -u @world = full system; -u pkg… = only those; a bare
+    // -u prints the usage (as Portage does).
     // Official half via libalpm sysupgrade (or install for selective);
     // AUR/ABS rebuilt when named or during full -u.
     if cli.update {
+        // Bare `emerge -u` names nothing to upgrade: usage and exit 1,
+        // like Portage. The full upgrade is `emerge -u @world`.
+        if is_bare_update(target_pkgs.is_empty(), has_world) {
+            print_help();
+            std::process::exit(1);
+        }
         // Named packages with -u: selective upgrade, not full system.
         let selective = !target_pkgs.is_empty() && !has_world;
         if selective {
@@ -5204,6 +5348,9 @@ fn run() -> anyhow::Result<()> {
                 .into_iter()
                 .filter(|(n, _, _, _)| !ignored.contains(n.as_str()))
                 .collect();
+        // `replaces=` (renamed / merged packages): listed in the plan and
+        // applied only when the user agrees below.
+        let replaces = crate::alpm_db::replaces_plan(&ignored);
         // Do NOT split pinned packages out of -Su into a second install:
         // versioned dep stacks (pipewire=1.6.10 with pipewire-audio) must
         // stay one libalpm transaction. World pins still drive the *plan*
@@ -5212,10 +5359,19 @@ fn run() -> anyhow::Result<()> {
 
         // AUR half planned up front so repo + AUR share one numbered pool
         // (same shape as the MERGE log line: `repo+aur …`).
-        let aur_plan = aur_upgrade_plan(cli.devel);
+        // `--repos` means no AUR at all: not even the version lookup.
+        let aur_plan = if cli.repos {
+            Vec::new()
+        } else {
+            aur_upgrade_plan(cli.devel)
+        };
 
         // Nothing to do: no prompt, no auto-clean noise.
-        if official_upgrades.is_empty() && aur_plan.is_empty() && system_missing.is_empty() {
+        if official_upgrades.is_empty()
+            && aur_plan.is_empty()
+            && system_missing.is_empty()
+            && replaces.is_empty()
+        {
             println!(">>> Nothing to merge; quitting.");
             if !cli.pretend {
                 clear_resume_state();
@@ -5238,6 +5394,17 @@ fn run() -> anyhow::Result<()> {
                 atom.t_yellow().bold(),
                 old,
                 newv
+            );
+        }
+        for r in &replaces {
+            println!(
+                "[{} {:<4}] {} [{}] (replaces {} [{}])",
+                "ebuild".t_green(),
+                "N".t_green().bold(),
+                format!("{}/{}", r.repo, r.new).t_green().bold(),
+                r.new_ver,
+                r.old.t_red().bold(),
+                r.old_ver
             );
         }
         for (name, old, newv) in &aur_plan {
@@ -5271,6 +5438,12 @@ fn run() -> anyhow::Result<()> {
                 system_missing.len()
             );
         }
+        if !replaces.is_empty() {
+            println!(
+                "       {} installed package(s) replaced by newer ones",
+                replaces.len()
+            );
+        }
         println!();
 
         // Full -u uses one libalpm -Su transaction (versioned dep stacks
@@ -5285,14 +5458,20 @@ fn run() -> anyhow::Result<()> {
             return Ok(());
         } else if !sync_dbs(false) {
             false
-        } else if official_upgrades.is_empty() {
+        } else if official_upgrades.is_empty() && replaces.is_empty() {
             true
         } else {
-            progress::begin(official_upgrades.len() + aur_plan.len());
-            let atoms: HashMap<String, String> = official_upgrades
+            // Asked before the progress display starts. The helper removes
+            // what is approved here inside the upgrade transaction itself.
+            let (replaced, replacers) = approve_replaces(&replaces);
+            progress::begin(official_upgrades.len() + aur_plan.len() + replaces.len());
+            let mut atoms: HashMap<String, String> = official_upgrades
                 .iter()
                 .map(|(n, _, v, r)| (n.clone(), progress::atom(r, n, v)))
                 .collect();
+            for r in &replaces {
+                atoms.insert(r.new.clone(), progress::atom(&r.repo, &r.new, &r.new_ver));
+            }
             let nums: std::cell::RefCell<HashMap<String, usize>> =
                 std::cell::RefCell::new(HashMap::new());
             let tx_size: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
@@ -5385,23 +5564,32 @@ fn run() -> anyhow::Result<()> {
                         done_pkgs.set(0);
                         nums.borrow_mut().clear();
                         tx_size.set(None);
+                        // The helper forgets approvals when a request ends.
+                        let mut again = replaced.clone();
+                        again.extend(replacers.iter().cloned());
+                        let _ = rootops::approve_confirmed(&again);
                         res = rootops::sysupgrade(&ignores, ae_opts, &mut show);
                     }
                 } else if msg.contains("conflicting dependencies")
                     && let Some(gone) = repo_conflict_unmerge_list(msg)
                 {
-                    match packages::unmerge_blockers(&gone) {
-                        Ok(()) => {
+                    let in_world = world_set::world_installed_snapshot();
+                    // Blockers and approved replaces go in one approval.
+                    let mut all = gone.clone();
+                    all.extend(replaced.iter().filter(|r| !gone.contains(*r)).cloned());
+                    match packages::approve_blockers(&all, &replacers) {
+                        Ok(approved) => {
                             done_pkgs.set(0);
                             nums.borrow_mut().clear();
                             tx_size.set(None);
                             res = rootops::sysupgrade(&ignores, ae_opts, &mut show);
-                            if res.is_err() {
-                                eprintln!(
-                                    "{} already unmerged: {}",
-                                    ">>> Warning:".t_yellow().bold(),
-                                    gone.join(", ")
-                                );
+                            if res.is_ok() {
+                                let blockers: Vec<String> = approved
+                                    .iter()
+                                    .filter(|n| gone.contains(*n))
+                                    .cloned()
+                                    .collect();
+                                packages::note_blockers_removed(&blockers, &in_world);
                             }
                         }
                         Err(e) => {
@@ -5968,7 +6156,8 @@ fn run() -> anyhow::Result<()> {
         }
     }
     if !target_pkgs.is_empty() {
-        maybe_news_banner();
+        // No news banner on installs: it is for a full upgrade and
+        // `--news` only (cached for an hour, see news.rs).
         if !cli.pretend {
             save_resume_state(&build_resume_args(&cli, &target_pkgs, has_world));
         }
@@ -6799,6 +6988,19 @@ fn run() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+mod bare_update_tests {
+    use super::is_bare_update;
+
+    #[test]
+    fn only_a_target_or_world_makes_u_do_something() {
+        assert!(is_bare_update(true, false)); // emerge -u
+        assert!(!is_bare_update(true, true)); // emerge -u @world
+        assert!(!is_bare_update(false, false)); // emerge -u pkg / @system / @set
+        assert!(!is_bare_update(false, true)); // emerge -u @world pkg
+    }
+}
+
+#[cfg(test)]
 mod action_priority_tests {
     use super::*;
 
@@ -6879,5 +7081,35 @@ mod action_priority_tests {
             "\n!!! Multiple actions requested... Please choose one only.\n!!! 'search' or 'depclean'\n\n"
         );
         assert_eq!(ActionKind::News.portage_name(), "check-news");
+    }
+}
+
+#[cfg(test)]
+mod dummy_flag_tests {
+    use super::dummy_flags_in;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn typed_dummy_flags_are_listed_once_as_typed() {
+        let argv = v(&[
+            "emerge",
+            "-uatN",
+            "--emptytree",
+            "--newuse",
+            "--backtrack=30",
+            "foo",
+        ]);
+        assert_eq!(
+            dummy_flags_in(&argv),
+            v(&["-N", "--emptytree", "--newuse", "--backtrack"])
+        );
+    }
+
+    #[test]
+    fn real_flags_and_args_after_double_dash_are_not_dummies() {
+        assert!(dummy_flags_in(&v(&["emerge", "-uat", "--quiet-build=y", "--", "-N"])).is_empty());
     }
 }

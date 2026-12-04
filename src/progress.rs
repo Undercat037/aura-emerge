@@ -171,10 +171,63 @@ pub(crate) fn note(text: &str) {
     status_draw();
 }
 
+/// Hooks and install scripts that failed in this run, for the summary
+/// `finish` prints.
+static FAILED_HOOKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Failure lines of `hook fail` / `hook out` / `hook warn` events.
+/// Normal hook and script output stays hidden; only failures and libalpm
+/// warnings are shown, above the Jobs line.
+fn on_hook_problem(ev: &str) -> bool {
+    if let Some(text) = ev.strip_prefix("hook out ") {
+        note(&format!("    {}", text));
+        return true;
+    }
+    if let Some(text) = ev.strip_prefix("hook warn ") {
+        note(&format!("{} {}", ">>> Warning:".t_yellow().bold(), text));
+        return true;
+    }
+    if let Some(rest) = ev.strip_prefix("hook fail ") {
+        // `<hook|script> <name> <message…>`
+        let mut p = rest.splitn(3, ' ');
+        let kind = p.next().unwrap_or("hook");
+        let name = p.next().unwrap_or("?");
+        let msg = p.next().unwrap_or("");
+        let what = if kind == "script" {
+            "install script of"
+        } else {
+            "hook"
+        };
+        note(&format!(
+            "{} {} {} failed: {}",
+            ">>> Error:".t_red().bold(),
+            what,
+            name.bold(),
+            msg
+        ));
+        if let Ok(mut f) = FAILED_HOOKS.lock() {
+            let label = if kind == "script" {
+                format!("{} (install script)", name)
+            } else {
+                format!("{} (hook)", name)
+            };
+            if !f.contains(&label) {
+                f.push(label);
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Handle a helper `hook …` event, keeping the Jobs footer pinned.
 ///
 ///   `hook start pre|post`  `>>> Running pre/post-transaction hooks...`
+///   `hook fail|out|warn …`  failed hooks / scripts and their output
 pub(crate) fn on_hook_event(ev: &str) {
+    if on_hook_problem(ev) {
+        return;
+    }
     let mut it = ev.split_whitespace();
     let (Some("hook"), Some(kind)) = (it.next(), it.next()) else {
         return;
@@ -224,6 +277,19 @@ pub(crate) fn finish() {
     fetch_clear();
     let _g = OUT.lock().unwrap_or_else(|e| e.into_inner());
     status_erase();
+    // Hooks and install scripts that failed: listed once, at the end.
+    let failed: Vec<String> = FAILED_HOOKS
+        .lock()
+        .map(|mut f| std::mem::take(&mut *f))
+        .unwrap_or_default();
+    if !failed.is_empty() {
+        eprintln!(
+            "{} {} hook(s)/install script(s) failed: {}",
+            ">>> Error:".t_red().bold(),
+            failed.len(),
+            failed.join(", ")
+        );
+    }
     let total = TOTAL.swap(0, Ordering::Relaxed);
     if total == 0 {
         return;

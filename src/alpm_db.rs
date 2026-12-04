@@ -388,6 +388,91 @@ pub(crate) fn upgradeable_detail(
     out
 }
 
+/// An installed package that a newer sync package replaces
+/// (`replaces=`), e.g. a renamed package. `-Su` only applies it when
+/// the user agrees (libalpm's own question, answered by the helper).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Replace {
+    pub(crate) old: String,
+    pub(crate) old_ver: String,
+    pub(crate) new: String,
+    pub(crate) new_ver: String,
+    pub(crate) repo: String,
+}
+
+/// Replacer in repo `new_idx` (0 = top priority) may replace a package
+/// whose origin repo is `old_idx`: same repo or a higher one. No origin
+/// (no repo has the old package): any repo.
+fn replace_repo_ok(new_idx: usize, old_idx: Option<usize>) -> bool {
+    old_idx.is_none_or(|o| new_idx <= o)
+}
+
+/// What `-Su` would be asked to replace: every sync package (our own
+/// `ae-*` repos aside) with a `replaces` entry naming an installed
+/// package. Left out: entries with a version restriction (libalpm still
+/// asks about them, and the answer stays No), ignored (masked, frozen,
+/// excluded) installed packages, a package that "replaces" itself, a
+/// replacer that `package.mask` blocks (`system/*`), a replacer
+/// shadowed by a repo of higher priority that has a package of the same
+/// name (that one is what an install would take), and a replacer from a
+/// repo of lower priority than the one the old package comes from.
+/// Allowed: the same repo (a rename) or a higher one (the package
+/// appeared there). An old package no repo has any more: any replacer.
+pub(crate) fn replaces_plan(ignored: &std::collections::HashSet<&str>) -> Vec<Replace> {
+    let Some(alpm) = open() else {
+        return Vec::new();
+    };
+    let local = alpm.localdb();
+    let mut out: Vec<Replace> = Vec::new();
+    // Names already provided by a repo earlier in priority order.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Real repos in effective (priority) order.
+    let mut dbs = Vec::new();
+    for db in alpm.syncdbs() {
+        if !is_ae_repo(db.name()) {
+            dbs.push(db);
+        }
+    }
+    for (di, db) in dbs.iter().enumerate() {
+        let mut here: Vec<String> = Vec::new();
+        for sp in db.pkgs() {
+            here.push(sp.name().to_string());
+            if seen.contains(sp.name()) || crate::mask::is_blocked(sp.name(), Some(db.name())) {
+                continue;
+            }
+            for r in sp.replaces() {
+                if r.version().is_some() {
+                    continue;
+                }
+                let old = r.name();
+                if old == sp.name()
+                    || ignored.contains(old)
+                    || ignored.contains(sp.name())
+                    || out.iter().any(|x| x.old == old)
+                {
+                    continue;
+                }
+                if let Ok(lp) = local.pkg(old) {
+                    // Repo the old package comes from: first one with it.
+                    let origin = dbs.iter().position(|d| d.pkg(old).is_ok());
+                    if !replace_repo_ok(di, origin) {
+                        continue;
+                    }
+                    out.push(Replace {
+                        old: old.to_string(),
+                        old_ver: lp.version().to_string(),
+                        new: sp.name().to_string(),
+                        new_ver: sp.version().to_string(),
+                        repo: db.name().to_string(),
+                    });
+                }
+            }
+        }
+        seen.extend(here);
+    }
+    out
+}
+
 pub(crate) fn installed_version(name: &str) -> Option<String> {
     let alpm = open()?;
     alpm.localdb()
@@ -1378,6 +1463,15 @@ pub(crate) fn complete_pkg_names(prefix: &str, limit: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replace_only_from_same_or_higher_repo() {
+        use super::replace_repo_ok;
+        assert!(replace_repo_ok(3, Some(3)));
+        assert!(replace_repo_ok(1, Some(3)));
+        assert!(!replace_repo_ok(10, Some(3)));
+        assert!(replace_repo_ok(10, None));
+    }
+
     use super::*;
 
     #[test]

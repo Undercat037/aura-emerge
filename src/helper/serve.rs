@@ -83,6 +83,11 @@ pub(crate) trait Backend {
     fn set_unmask(&mut self, _atoms: &[String]) -> io::Result<()> {
         Ok(())
     }
+    /// Installed packages that may be removed inside the next
+    /// transaction to resolve a conflict (single use).
+    fn approve_removals(&mut self, _names: &[String]) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The real thing.
@@ -167,6 +172,11 @@ impl Backend for Real {
         pkgmask::set_onetime(atoms);
         Ok(())
     }
+
+    fn approve_removals(&mut self, names: &[String]) -> io::Result<()> {
+        pkgdb::approve_removals(names);
+        Ok(())
+    }
 }
 
 fn dispatch<B: Backend, W: Write>(be: &mut B, req: &Request, out: &mut W) -> io::Result<()> {
@@ -205,6 +215,7 @@ fn dispatch<B: Backend, W: Write>(be: &mut B, req: &Request, out: &mut W) -> io:
         }),
         Request::SetReason { explicit, names } => be.set_reason(*explicit, names),
         Request::Unmask { atoms } => be.set_unmask(atoms),
+        Request::Approve { names } => be.approve_removals(names),
         Request::CopyOut {
             uid,
             gid,

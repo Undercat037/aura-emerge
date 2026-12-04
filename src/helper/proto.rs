@@ -137,6 +137,13 @@ pub(crate) enum Request {
     Unmask {
         atoms: Vec<String>,
     },
+    /// Installed packages the user agreed to have removed *inside* the
+    /// next install / upgrade / `-U` transaction when they conflict with
+    /// an incoming package (wire verb `approve`). Single use: the helper
+    /// forgets them when that request ends, so nothing carries over.
+    Approve {
+        names: Vec<String>,
+    },
     /// One line appended to a whitelisted file.
     Append {
         target: Target,
@@ -204,6 +211,7 @@ impl Request {
                 names.clone(),
             ),
             Request::Unmask { atoms } => ("unmask", atoms.clone()),
+            Request::Approve { names } => ("approve", names.clone()),
             Request::CopyOut {
                 uid,
                 gid,
@@ -322,6 +330,10 @@ impl Request {
             "unmask" => {
                 validate::unmask_atoms(&args)?;
                 Ok(Request::Unmask { atoms: args })
+            }
+            "approve" => {
+                validate::atoms(&args)?;
+                Ok(Request::Approve { names: args })
             }
             "copyout" => {
                 if args.len() < 4 {
@@ -509,6 +521,9 @@ mod tests {
                 names: vec!["old-pkg".into()],
             });
         }
+        roundtrip(Request::Approve {
+            names: vec!["jack2".into(), "extra/old-pkg".into()],
+        });
         roundtrip(Request::SetReason {
             explicit: true,
             names: vec!["foo".into()],
