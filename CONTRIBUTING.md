@@ -14,9 +14,17 @@ Pull requests are welcome, thank you.
 - For anything that changes documented behaviour (a flag, a default, a prompt), open an issue first so the direction is agreed before you write code.
 - Keep the style of the surrounding code.
 
+## Keeping your branch up to date
+
+```bash
+git fetch origin
+git rebase origin/main
+git push origin nickname/dev --force-with-lease
+```
+
 ## Build and test
 
-```
+```bash
 cargo build
 cargo test --release
 make test            # the same, plus `cargo deny`
