@@ -1111,56 +1111,71 @@ fn install_files_resolving_conflicts(
     crate::conflict::print_dependents(&plan, &crate::alpm_db::required_by);
 
     // Always asked, with or without --ask: this removes installed packages.
+    // The removal then happens inside the install transaction itself, so
+    // an install that fails leaves the blockers where they were.
     let _ = ask;
     let gone: Vec<String> = plan.unmerge.iter().map(|u| u.name.clone()).collect();
     if !confirm_conflict_unmerge_for(&gone) {
         return false;
     }
     let in_world = crate::world_set::world_installed_snapshot();
-    if let Err(e) = unmerge_blockers(&gone) {
-        let m = e.strip_prefix("helper refused: ").unwrap_or(e.as_str());
-        eprintln!("{} {}", ">>> Error:".t_red().bold(), m);
-        return false;
-    }
-    // Only the repo install is wrapped in snapshot + reconcile; here the
-    // removal is ours, so untrack what is gone right away.
-    let tracked: Vec<String> = gone
-        .iter()
-        .filter(|n| in_world.contains(*n))
-        .cloned()
-        .collect();
-    if !tracked.is_empty()
-        && let Err(e) = crate::world_set::remove_from_world_set(&tracked)
-    {
-        eprintln!(
-            ">>> Warning: package(s) unmerged but world was not updated: {:#}",
-            e
-        );
-    }
+    let approved = match approve_blockers(&gone, &[]) {
+        Ok(a) => a,
+        Err(e) => {
+            let m = e.strip_prefix("helper refused: ").unwrap_or(e.as_str());
+            eprintln!("{} {}", ">>> Error:".t_red().bold(), m);
+            return false;
+        }
+    };
     match crate::rootops::install_files(pinned, opts, &mut |ev| crate::progress::on_hook_event(ev))
     {
         Ok(()) => {
             crate::progress::status_resume();
+            note_blockers_removed(&approved, &in_world);
+            // Only the repo install is wrapped in snapshot + reconcile; here
+            // the removal is ours, so untrack what is gone right away.
+            let tracked: Vec<String> = approved
+                .iter()
+                .filter(|n| in_world.contains(*n))
+                .cloned()
+                .collect();
+            if !tracked.is_empty()
+                && let Err(e) = crate::world_set::remove_from_world_set(&tracked)
+            {
+                eprintln!(
+                    ">>> Warning: package(s) unmerged but world was not updated: {:#}",
+                    e
+                );
+            }
             true
         }
         Err(e2) => {
             let m2 = e2.strip_prefix("helper refused: ").unwrap_or(e2.as_str());
             eprintln!("{} {}", ">>> Error:".t_red().bold(), m2);
             eprintln!(
-                "{} already unmerged: {} (put back with emerge if needed)",
-                ">>> Warning:".t_yellow().bold(),
-                gone.join(", ")
+                "{} nothing was unmerged: the install failed as a whole",
+                ">>>".t_yellow().bold()
             );
             false
         }
     }
 }
 
-/// `-Rdd` of the packages that block an install, remembered for `--undo`.
-/// Dependency checks are off on purpose; the user saw who needs them.
-/// `package.protect` wins: protected blockers are not removed (incoming
-/// package must yield or the install fails).
-pub(crate) fn unmerge_blockers(names: &[String]) -> Result<(), String> {
+/// The agreed removal of packages that block an install. They are not
+/// removed here: the helper removes them *inside* its next transaction
+/// (install / upgrade / `-U`), so an install that fails removes nothing
+/// and there is no separate `-Rdd`. `package.protect` wins (protected
+/// blockers are left alone, so the incoming package must yield or the
+/// install fails) and HoldPkg is confirmed. Returns the names approved;
+/// call `note_blockers_removed` once the transaction went through.
+///
+/// `replacers` are `repo/name` atoms of packages approved to replace
+/// installed ones (`replaces=`); they travel in the same approval, which
+/// the helper replaces as a whole each time.
+pub(crate) fn approve_blockers(
+    names: &[String],
+    replacers: &[String],
+) -> Result<Vec<String>, String> {
     let (names, held) = crate::hold::split_protected(names);
     crate::hold::report_protected(&held);
     if names.is_empty() {
@@ -1168,18 +1183,21 @@ pub(crate) fn unmerge_blockers(names: &[String]) -> Result<(), String> {
             "all conflicting packages are protected (package.protect); cannot auto-resolve".into(),
         );
     }
-    let in_world = crate::world_set::world_installed_snapshot();
-    crate::rootops::remove(
-        crate::helper::validate::RemoveMode::Unmerge,
-        &names,
-        &mut |ev| crate::progress::on_hook_event(ev),
-    )?;
+    crate::hold::confirm_holdpkg(&names)?;
+    let mut all = names.clone();
+    all.extend(replacers.iter().cloned());
+    crate::rootops::approve_confirmed(&all)?;
+    Ok(names)
+}
+
+/// The transaction that removed `names` went through: remember them for
+/// `--undo`. `in_world` is the world snapshot taken before it.
+pub(crate) fn note_blockers_removed(names: &[String], in_world: &HashSet<String>) {
     let removed: Vec<(String, bool)> = names
         .iter()
         .map(|n| (n.clone(), in_world.contains(n)))
         .collect();
     crate::conflict::record_removed(&removed);
-    Ok(())
 }
 
 /// AE Force: files owned by no package block the install.
@@ -1283,25 +1301,21 @@ fn retry_with_aeforce(
     }
 }
 
-/// Question under the conflict list (Enter = Yes). Without `--ask`
-/// the answer is Yes.
-pub(crate) fn confirm_conflict_unmerge(ask: bool) -> bool {
+/// Question under the conflict list. Installed packages go away, so it
+/// is always asked (with or without `--ask`), and Enter or end of input
+/// mean No.
+pub(crate) fn confirm_conflict_unmerge(_ask: bool) -> bool {
     print!(
         "{} Would you like to unmerge the conflicting packages and continue? [{}/{}] ",
         ">>>".t_yellow().bold(),
-        "Yes".t_green().bold(),
-        "No".t_red().bold()
+        "y".bold(),
+        "N".bold()
     );
     let _ = io::stdout().flush();
-    let ok = if !ask {
-        println!("Yes");
-        true
-    } else {
-        matches!(
-            crate::read_line_raw().trim().to_ascii_lowercase().as_str(),
-            "" | "y" | "yes"
-        )
-    };
+    let ok = matches!(
+        crate::read_line_raw().trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    );
     if !ok {
         println!("{} Quitting.", ">>>".t_yellow().bold());
     }
@@ -1367,18 +1381,32 @@ pub(crate) fn confirm_action(ask: bool, action: &str) -> bool {
     }
     // No >>> on the question -- Portage prints it bare; arrows are for
     // status lines. Yes/No colored so the choice is readable at a glance.
-    print!(
-        "Would you like to {} these packages? [{}/{}] ",
-        action,
-        "Yes".t_green().bold(),
-        "No".t_red().bold()
-    );
+    // Removals default to No (Enter and end of input); a merge keeps
+    // Portage's Enter = Yes, but a closed stdin is never an answer.
+    let removal = matches!(action, "unmerge" | "depclean" | "prune" | "demote");
+    if removal {
+        print!(
+            "Would you like to {} these packages? [{}/{}] ",
+            action,
+            "y".bold(),
+            "N".bold()
+        );
+    } else {
+        print!(
+            "Would you like to {} these packages? [{}/{}] ",
+            action,
+            "Yes".t_green().bold(),
+            "No".t_red().bold()
+        );
+    }
     let _ = io::stdout().flush();
-    let answer = crate::read_line_raw();
-    let ok = matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "" | "y" | "yes"
-    );
+    let ok = match crate::read_line_opt() {
+        None => false,
+        Some(a) => {
+            let a = a.trim().to_ascii_lowercase();
+            a == "y" || a == "yes" || (a.is_empty() && !removal)
+        }
+    };
     if !ok {
         println!("{} Quitting.", ">>>".t_yellow().bold());
     }
@@ -2075,8 +2103,12 @@ pub(crate) fn pkgbuild_view_step(pkgbase: &str, dir: &std::path::Path) -> Pkgbui
         ">>>".t_yellow().bold()
     );
     io::stderr().flush().ok();
-    let answer = read_line_raw();
-    if answer.trim().is_empty() || answer.trim().eq_ignore_ascii_case("y") {
+    // Enter = Yes, but a closed stdin is not an answer.
+    let answer = crate::read_line_opt();
+    if answer
+        .as_deref()
+        .is_some_and(|a| a.trim().is_empty() || a.trim().eq_ignore_ascii_case("y"))
+    {
         return PkgbuildViewOutcome {
             proceed: true,
             edited: false,
@@ -3173,7 +3205,9 @@ pub(crate) fn check_devel_all() -> bool {
             );
         }
         println!();
-        println!(">>> Use `emerge -u --devel` to rebuild these along with the normal upgrade.");
+        println!(
+            ">>> Use `emerge -u @world --devel` to rebuild these along with the normal upgrade."
+        );
     }
     if !unknown.is_empty() {
         println!();

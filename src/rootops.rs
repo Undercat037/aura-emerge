@@ -247,6 +247,19 @@ pub(crate) fn remove(
     with_helper(|c| c.remove(mode, names, on_event)).map_err(|e| e.to_string())
 }
 
+/// Approves removals for the next helper request: installed package
+/// names that may be removed inside that one transaction (conflicts,
+/// `replaces=`) and `repo/name` atoms of approved replacers. The helper
+/// takes the whole list as the new approval and forgets it when the
+/// request ends. HoldPkg is confirmed by the caller
+/// (`packages::approve_blockers`).
+pub(crate) fn approve_confirmed(names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    with_helper(|c| c.approve_removals(names)).map_err(|e| e.to_string())
+}
+
 /// `-D --asexplicit` / `--asdeps`.
 pub(crate) fn set_reason(explicit: bool, names: &[String]) -> Result<(), String> {
     if names.is_empty() {

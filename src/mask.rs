@@ -552,6 +552,16 @@ mod tests {
     }
 }
 
+/// User `package.mask` hit that no `package.unmask` entry and no one-time
+/// `UNMASK` lifts. Profile masks are not looked at.
+pub(crate) fn user_mask_holds(name: &str, repo: Option<&str>) -> bool {
+    find(name, repo).is_some()
+        && !is_unmasked(name, repo)
+        && !is_unmasked(name, None)
+        && !env_unmask_matches(name, repo)
+        && !env_unmask_matches(name, None)
+}
+
 /// User `package.mask` **or** active profile `package.mask`, unless
 /// matched by `package.unmask` or the one-time `UNMASK` variable.
 pub(crate) fn is_blocked(name: &str, repo: Option<&str>) -> bool {

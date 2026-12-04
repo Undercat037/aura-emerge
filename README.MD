@@ -82,9 +82,9 @@ emerge --prune                      # remove everything that is not in world
 
 # Updating
 emerge --sync                       # refresh package databases
-emerge -u                           # full upgrade (repos + AUR)
-emerge -u --devel                   # ...and rebuild -git/-hg/-svn/-bzr packages with a newer upstream
-emerge -u --exclude linux --keep-going # exclude the `linux` package from the upgrade
+emerge -u @world                    # full upgrade (repos + AUR); a bare `emerge -u` prints the usage
+emerge -u @world --devel            # ...and rebuild -git/-hg/-svn/-bzr packages with a newer upstream
+emerge -u @world --exclude linux --keep-going # exclude the `linux` package from the upgrade
 
 # World and sets
 emerge @world                       # install everything from world that is missing
@@ -302,7 +302,7 @@ If one name in a batch install is not found, the rest is still installed; the mi
 | Command | Action |
 |---------|--------|
 | `emerge @world` | *Provision:* installs what is in world but not yet installed. Keep world in your dotfiles, clone it onto a new machine, run this |
-| `emerge -u` / `emerge -u @world` | *Upgrade:* upgrades everything installed (repos + AUR); does not read world |
+| `emerge -u @world` | *Upgrade:* upgrades everything installed (repos + AUR); does not read world. A bare `emerge -u` prints the usage, as in Portage |
 | `emerge --sync` | Only refreshes databases (`-Sy` / `-Syy`) |
 
 **Custom sets.** `/etc/portage/sets/<name>` (or `<name>.set`) is invoked as `@<name>`. One package per line, `#` comments allowed; a line `@other` nests another set (recursive, cycle-safe). Installing `@name` records `@name` in world, so the set's members are protected from depclean until you remove them from the set file. If both `game-kit` and `game-kit.set` exist, `@game-kit` is rejected as ambiguous.
@@ -360,8 +360,8 @@ A dependency that is not named in anyone's "Depends On" (resolved through `provi
 `--keep-going` does not stop a batch operation (`@world`, `-u`, `--batchinstall`, several packages) at the first error: failures are remembered, a summary is printed at the end and the exit code is non-zero. The next `--resume` retries only what failed.
 
 ```bash
-emerge -u --exclude linux --exclude aur/ayugram-desktop-bin
-emerge -u --keep-going
+emerge -u @world --exclude linux --exclude aur/ayugram-desktop-bin
+emerge -u @world --keep-going
 emerge --resume
 ```
 
@@ -397,13 +397,13 @@ libalpm runs every `*.hook` on install, removal, `-U` and `-Su`, just like pacma
 /etc/portage/hooks/          aura-emerge's own hooks (alpm-hooks(5) format)
 ```
 
-All three are always registered, even without `HookDir` in `pacman.conf`. Progress: `>>> Running pre-transaction hooks...` / `>>> (2 of 4) Install DKMS modules`.
+All three are always registered, even without `HookDir` in `pacman.conf`. Progress: `>>> Running pre-transaction hooks...` / `>>> (2 of 4) Install DKMS modules`. Hook and install-script output is not shown (progress lines only), but a failure is: the hook or script is named with its last output lines, libalpm warnings come as `>>> Warning:` lines, and the ones that failed are listed once more at the end. When names clash, a hook in `/etc/pacman.d/hooks/` overrides the packaged one of the same name, as in pacman.
 
 ### Updating
 
-`emerge -u` upgrades the repos and the AUR (it does not read world). Two things a plain upgrade misses:
+`emerge -u @world` upgrades the repos and the AUR (it does not read world; a bare `emerge -u` prints the usage, as in Portage, and `emerge -u <package>` upgrades only that package). Three things a plain upgrade misses:
 
-**Devel packages (`-git`, `-hg`, `-svn`, `-bzr`).** The AUR version changes only when the maintainer re-uploads the package, so `-u` often misses upstream changes. `-u --devel` (upgrade) and `--check-devel` (report only) close that gap: for each installed devel package they take the `git+` URL from the PKGBUILD, run `git ls-remote` (no clone needed) and compare with the hash from last time (`~/.cache/aura-emerge/devel.state`). Git only for now; `-hg`/`-svn`/`-bzr` are reported as "couldn't determine" rather than skipped silently.
+**Devel packages (`-git`, `-hg`, `-svn`, `-bzr`).** The AUR version changes only when the maintainer re-uploads the package, so `-u` often misses upstream changes. `-u @world --devel` (upgrade) and `--check-devel` (report only) close that gap: for each installed devel package they take the `git+` URL from the PKGBUILD, run `git ls-remote` (no clone needed) and compare with the hash from last time (`~/.cache/aura-emerge/devel.state`). Git only for now; `-hg`/`-svn`/`-bzr` are reported as "couldn't determine" rather than skipped silently.
 
 **Broken library links.** Arch has no preserved-libs tracking, so there are two tools:
 
@@ -411,12 +411,14 @@ All three are always registered, even without `HookDir` in `pacman.conf`. Progre
 - `--revdep-rebuild` reads ELF files (`DT_NEEDED`, `DT_RPATH`/`DT_RUNPATH`) and finds binaries linked against a `.so` that no longer exists (the classic breakage after an `openssl`/`icu`/`boost` upgrade). AUR/local packages are rebuilt through the sandbox; official-repo packages cannot be rebuilt here, so the missing library is looked up with `pacman -F` and the package that provides it is offered for installation. `--exclude` and the [mask](#packagemask-and-packageunmask) apply.
 
 ```bash
-emerge -u --devel
+emerge -u @world --devel
 emerge --check-devel
 emerge @preserved-rebuild -p     # list only
 emerge --revdep-rebuild -p       # scan only
 emerge --revdep-rebuild          # scan, then ask before fixing
 ```
+
+**Replaced packages (`replaces=`).** A newer package can declare that it replaces an installed one (a rename or a merge). Such pairs are shown in the plan as `[ebuild  N] repo/new [ver] (replaces old [ver])` and are applied only after a separate question (always asked, default No); the old package is removed in the same transaction. Not offered: a replacer blocked by `package.mask`, a replacer shadowed by a package of the same name in a repository of higher priority, and a replaced package that is frozen, excluded or protected.
 
 ### Removing
 
@@ -477,7 +479,7 @@ emerge --unmerge --ask linux-zen-headers
 
 `--log <PATH>` additionally writes a session log (command, emerge.log lines, full build output) — for bug reports; append-only.
 
-`emerge --news` fetches the [Arch Linux news RSS feed](https://archlinux.org/feeds/news/); read state is kept in `~/.cache/aura-emerge/news.state` (no root needed).
+`emerge --news` fetches the [Arch Linux news RSS feed](https://archlinux.org/feeds/news/); read state is kept in `~/.cache/aura-emerge/news.state` (no root needed). The feed is cached for an hour (`~/.cache/aura-emerge/news.feed`); the unread count is shown before a full `-u`, not on every install.
 
 ```bash
 emerge --news        # list, unread marked [N]
@@ -613,7 +615,7 @@ emerge neovim-git --aur --scan
 - writes only to the build directory (+ the configured `PKGDEST` / `SRCDEST` / …);
 - the network is shared by default, other namespaces are disabled;
 - `fakeroot` in `package()` runs in a nested `bwrap` with uid 0;
-- a seccomp denylist (ptrace, kexec, module load/unload, mount/umount, pivot_root, reboot, swapon/swapoff, iopl/ioperm, bpf, userfaultfd, …).
+- a seccomp denylist (ptrace, kexec, module load/unload, reboot, swapon/swapoff, iopl/ioperm, …); `bpf`, `io_uring`, `perf_event_open`, `userfaultfd`, the keyring calls and `syslog` answer EPERM. `mount`, `umount2` and `pivot_root` stay allowed: the fakeroot shim is a nested bwrap that needs them.
 
 | Flag | Effect |
 |------|--------|
@@ -621,6 +623,8 @@ emerge neovim-git --aur --scan
 | `--unshare-net-build` | Network only for download and `prepare()`; `build()`/`check()`/`package()` have none |
 
 Dependency installation (`pacman -S`) and the final `pacman -U` run **outside** the sandbox — they do not execute PKGBUILD code.
+
+**ccache and sccache.** With `ccache` in `BUILDENV` (or `FEATURES="ccache"`), or `RUSTC_WRAPPER=sccache` / `SCCACHE_DIR` in the environment, a persistent cache is bound into the sandbox, one per source (`aur`, `abs`, `local`) under `~/.cache/aura-emerge/compiler-cache/`: a hostile PKGBUILD can only poison the cache of builds from the same source. Size and compression variables (`CCACHE_MAXSIZE`, `SCCACHE_CACHE_SIZE`, …) are passed through; variables that hold paths are not.
 
 ### Auditing prebuilt archives
 
@@ -662,7 +666,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--search-all` | With `-s`: show the same name from every repo (like `pacman -Ss`) |
 | `-sv` | Detailed package information |
 | `-v`, `--verbose` | Verbose output / detailed info during search (`-sv`) |
-| `-u`, `--update` | Full system upgrade (does not read world) |
+| `-u`, `--update` | Upgrade: `-u @world` is the full system upgrade (does not read world), `-u <package>` upgrades only the named ones; a bare `-u` prints the usage |
 | `--devel` | With `-u`: also rebuild `-git`/`-hg`/`-svn`/`-bzr` packages whose upstream moved ahead |
 | `--check-devel` | Show devel packages with upstream changes (no rebuild) |
 | `-C`, `--unmerge` | Remove packages (unmerge) |
@@ -675,7 +679,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `-n`, `--noreplace` | Do not reinstall if already present (same or newer version) |
 | `--with-optdeps` | Also install optional dependencies of official-repo packages |
 | `--aur` | Force AUR only (AUR-only dependencies are always built recursively) |
-| `--repos` | Official repositories only (leave the AUR alone) |
+| `--repos` | Official repositories only (leave the AUR alone; no AUR requests at all, also with `-u`) |
 | `--abs` | Build from ABS (`pkgctl`) in the bwrap sandbox |
 | `--no-sandbox` | Disable bwrap for AUR/ABS; plain makepkg with no isolation (also skips the fallback confirmation) |
 | `--unshare-net-build` | No network during build()/check()/package() (the network stays on in `prepare()`) |
@@ -693,7 +697,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--refresh` | Force `-Syy` (with `--sync` or `-u`) |
 | `--info` | System information, like Gentoo's `emerge --info` |
 | `--pkginfo <pkg…>` | Details of an installed package (`-v` lists files) |
-| `--news [N\|all]` | Arch Linux news: no argument — list, `N` — read an item, `all` — mark everything read |
+| `--news [N\|all]` | Arch Linux news: no argument — list, `N` — read an item, `all` — mark everything read; the feed is cached for an hour |
 | `--select` | Add to world without installing |
 | `--deselect` | Remove from world without uninstalling |
 | `--check-world` | Show world entries that are missing from the system or installed non-explicitly |

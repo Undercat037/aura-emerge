@@ -82,9 +82,9 @@ emerge --prune                      # удалить всё, чего нет в 
 
 # Обновление
 emerge --sync                       # обновить базы пакетов
-emerge -u                           # полное обновление (репозитории + AUR)
-emerge -u --devel                   # ...и пересобрать -git/-hg/-svn/-bzr, чей upstream ушёл вперёд
-emerge -u --exclude linux --keep-going # исключить пакет `linux` из обновления
+emerge -u @world                    # полное обновление (репозитории + AUR); голый `emerge -u` печатает справку
+emerge -u @world --devel            # ...и пересобрать -git/-hg/-svn/-bzr, чей upstream ушёл вперёд
+emerge -u @world --exclude linux --keep-going # исключить пакет `linux` из обновления
 
 # World и наборы
 emerge @world                       # установить всё из world, чего ещё нет
@@ -302,7 +302,7 @@ chaotic-aur/visual-studio-code-bin
 | Команда | Действие |
 |---------|----------|
 | `emerge @world` | *Провизия:* ставит то, что есть в world, но ещё не установлено. Держите world в dotfiles, клонируйте на новую машину, запускайте |
-| `emerge -u` / `emerge -u @world` | *Обновление:* обновляет всё установленное (репозитории + AUR); world не читает |
+| `emerge -u @world` | *Обновление:* обновляет всё установленное (репозитории + AUR); world не читает. Голый `emerge -u` печатает справку, как в Portage |
 | `emerge --sync` | Только обновление баз (`-Sy` / `-Syy`) |
 
 **Собственные наборы.** `/etc/portage/sets/<name>` (или `<name>.set`) вызывается как `@<name>`. Один пакет на строку, комментарии `#` допустимы; строка `@other` вкладывает другой набор (рекурсивно, циклы безопасны). Установка `@name` записывает `@name` в world, поэтому члены набора защищены от depclean, пока их не уберут из файла набора. Если существуют и `game-kit`, и `game-kit.set`, `@game-kit` отклоняется как неоднозначный.
@@ -360,8 +360,8 @@ emerge --batchinstall pkgs.txt        # тот же формат, но файл 
 `--keep-going` не останавливает пакетную операцию (`@world`, `-u`, `--batchinstall`, несколько пакетов) на первой ошибке: сбои запоминаются, в конце печатается итог и возвращается ненулевой код. Следующий `--resume` повторит только то, что упало.
 
 ```bash
-emerge -u --exclude linux --exclude aur/ayugram-desktop-bin
-emerge -u --keep-going
+emerge -u @world --exclude linux --exclude aur/ayugram-desktop-bin
+emerge -u @world --keep-going
 emerge --resume
 ```
 
@@ -397,13 +397,13 @@ libalpm выполняет каждый `*.hook` при установке, уд
 /etc/portage/hooks/          собственные хуки aura-emerge (формат alpm-hooks(5))
 ```
 
-Все три регистрируются всегда, даже без `HookDir` в `pacman.conf`. Ход выполнения: `>>> Running pre-transaction hooks...` / `>>> (2 of 4) Install DKMS modules`.
+Все три регистрируются всегда, даже без `HookDir` в `pacman.conf`. Ход выполнения: `>>> Running pre-transaction hooks...` / `>>> (2 of 4) Install DKMS modules`. Вывод хуков и install-скриптов не показывается (только строки хода выполнения), но сбой показывается: называются хук или скрипт и последние строки их вывода, предупреждения libalpm идут строками `>>> Warning:`, а упавшие перечисляются ещё раз в конце. При совпадении имён хук из `/etc/pacman.d/hooks/` перекрывает хук пакета, как в pacman.
 
 ### Обновление
 
-`emerge -u` обновляет репозитории и AUR (world не читает). Две вещи, которых не хватает обычному обновлению:
+`emerge -u @world` обновляет репозитории и AUR (world не читает; голый `emerge -u` печатает справку, как в Portage, а `emerge -u <пакет>` обновляет только этот пакет). Три вещи, которых не хватает обычному обновлению:
 
-**Devel-пакеты (`-git`, `-hg`, `-svn`, `-bzr`).** Версия в AUR меняется, только когда мейнтейнер перезаливает пакет, поэтому `-u` часто не видит изменений в upstream. `-u --devel` (обновление) и `--check-devel` (только отчёт) закрывают этот пробел: для каждого установленного devel-пакета берут URL `git+` из PKGBUILD, делают `git ls-remote` (клон не нужен) и сравнивают с хешем прошлого раза (`~/.cache/aura-emerge/devel.state`). Пока только git; `-hg`/`-svn`/`-bzr` выводятся как «couldn't determine», а не пропускаются молча.
+**Devel-пакеты (`-git`, `-hg`, `-svn`, `-bzr`).** Версия в AUR меняется, только когда мейнтейнер перезаливает пакет, поэтому `-u` часто не видит изменений в upstream. `-u @world --devel` (обновление) и `--check-devel` (только отчёт) закрывают этот пробел: для каждого установленного devel-пакета берут URL `git+` из PKGBUILD, делают `git ls-remote` (клон не нужен) и сравнивают с хешем прошлого раза (`~/.cache/aura-emerge/devel.state`). Пока только git; `-hg`/`-svn`/`-bzr` выводятся как «couldn't determine», а не пропускаются молча.
 
 **Сломанные ссылки на библиотеки.** В Arch нет учёта preserved-libs, поэтому есть два инструмента:
 
@@ -411,12 +411,14 @@ libalpm выполняет каждый `*.hook` при установке, уд
 - `--revdep-rebuild` читает ELF-файлы (`DT_NEEDED`, `DT_RPATH`/`DT_RUNPATH`) и находит бинарники, линкующиеся с несуществующим `.so` (классическая поломка после обновления `openssl`/`icu`/`boost`). Пакеты AUR/локальные пересобираются через песочницу; пакеты официальных репозиториев пересобрать нельзя, поэтому недостающая библиотека ищется через `pacman -F`, а пакет, который её предоставляет, предлагается к установке. `--exclude` и [маска](#packagemask-и-packageunmask) действуют.
 
 ```bash
-emerge -u --devel
+emerge -u @world --devel
 emerge --check-devel
 emerge @preserved-rebuild -p     # только список
 emerge --revdep-rebuild -p       # только скан
 emerge --revdep-rebuild          # скан, затем вопрос перед исправлением
 ```
+
+**Заменённые пакеты (`replaces=`).** Новый пакет может объявить, что заменяет установленный (переименование или слияние). Такие пары показываются в плане как `[ebuild  N] репо/новый [версия] (replaces старый [версия])` и применяются только после отдельного вопроса (спрашивается всегда, по умолчанию No); старый пакет удаляется в той же транзакции. Не предлагаются: заменяющий пакет под `package.mask`, заменяющий пакет, перекрытый одноимённым из репозитория с более высоким приоритетом, и заменяемый пакет под freeze, `--exclude` или `package.protect`.
 
 ### Удаление
 
@@ -477,7 +479,7 @@ emerge --unmerge --ask linux-zen-headers
 
 `--log <PATH>` дополнительно пишет лог сессии (команда, строки emerge.log, полный вывод сборки) — для баг-репортов; только дозапись.
 
-`emerge --news` получает [RSS-ленту новостей Arch Linux](https://archlinux.org/feeds/news/); состояние прочитанного — в `~/.cache/aura-emerge/news.state` (root не нужен).
+`emerge --news` получает [RSS-ленту новостей Arch Linux](https://archlinux.org/feeds/news/); состояние прочитанного — в `~/.cache/aura-emerge/news.state` (root не нужен). Лента кешируется на час (`~/.cache/aura-emerge/news.feed`); число непрочитанных показывается перед полным `-u`, а не при каждой установке.
 
 ```bash
 emerge --news        # список, непрочитанные помечены [N]
@@ -613,7 +615,7 @@ emerge neovim-git --aur --scan
 - запись только в каталог сборки (+ настроенные `PKGDEST` / `SRCDEST` / …);
 - сеть по умолчанию общая, остальные пространства имён отключены;
 - `fakeroot` в `package()` работает во вложенном `bwrap` с uid 0;
-- seccomp-denylist (ptrace, kexec, загрузка/выгрузка модулей, mount/umount, pivot_root, reboot, swapon/swapoff, iopl/ioperm, bpf, userfaultfd, …).
+- seccomp-denylist (ptrace, kexec, загрузка/выгрузка модулей, reboot, swapon/swapoff, iopl/ioperm, …); `bpf`, `io_uring`, `perf_event_open`, `userfaultfd`, вызовы keyring и `syslog` отвечают EPERM. `mount`, `umount2` и `pivot_root` разрешены: они нужны вложенному bwrap у fakeroot-шима.
 
 | Флаг | Эффект |
 |------|--------|
@@ -621,6 +623,8 @@ emerge neovim-git --aur --scan
 | `--unshare-net-build` | Сеть только для загрузки и `prepare()`; `build()`/`check()`/`package()` — без сети |
 
 Установка зависимостей (`pacman -S`) и финальный `pacman -U` выполняются **вне** песочницы — они не запускают код PKGBUILD.
+
+**ccache и sccache.** Если в `BUILDENV` есть `ccache` (или `FEATURES="ccache"`) либо в окружении заданы `RUSTC_WRAPPER=sccache` / `SCCACHE_DIR`, в песочницу монтируется постоянный кеш, отдельный для каждого источника (`aur`, `abs`, `local`), в `~/.cache/aura-emerge/compiler-cache/`: враждебный PKGBUILD может отравить только кеш сборок того же источника. Переменные размера и сжатия (`CCACHE_MAXSIZE`, `SCCACHE_CACHE_SIZE`, …) передаются, переменные с путями — нет.
 
 ### Проверка готовых архивов
 
@@ -662,7 +666,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--search-all` | С `-s`: показать одно и то же имя из каждого репозитория (как `pacman -Ss`) |
 | `-sv` | Подробная информация о пакете |
 | `-v`, `--verbose` | Подробный вывод / детальная информация при поиске (`-sv`) |
-| `-u`, `--update` | Полное обновление системы (world не читает) |
+| `-u`, `--update` | Обновление: `-u @world` — полное обновление системы (world не читает), `-u <пакет>` — только указанные; голый `-u` печатает справку |
 | `--devel` | С `-u`: также пересобрать `-git`/`-hg`/`-svn`/`-bzr`, чей upstream ушёл вперёд |
 | `--check-devel` | Показать devel-пакеты с изменениями в upstream (без пересборки) |
 | `-C`, `--unmerge` | Удалить пакеты (unmerge) |
@@ -675,7 +679,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `-n`, `--noreplace` | Не переустанавливать, если уже есть (та же или более новая версия) |
 | `--with-optdeps` | Также установить опциональные зависимости пакетов из официальных репозиториев |
 | `--aur` | Принудительно только AUR (зависимости только из AUR собираются рекурсивно всегда) |
-| `--repos` | Только официальные репозитории (AUR не трогать) |
+| `--repos` | Только официальные репозитории (AUR не трогать; запросов к AUR нет и при `-u`) |
 | `--abs` | Сборка из ABS (`pkgctl`) в песочнице bwrap |
 | `--no-sandbox` | Отключить bwrap для AUR/ABS; обычный makepkg без изоляции (также пропускает подтверждение fallback'а) |
 | `--unshare-net-build` | Без сети во время build()/check()/package() (в `prepare()` сеть остаётся) |
@@ -693,7 +697,7 @@ emerge --usepkgbuild ./ae-scanner-checker --scan
 | `--refresh` | Принудительный `-Syy` (с `--sync` или `-u`) |
 | `--info` | Информация о системе, как `emerge --info` в Gentoo |
 | `--pkginfo <pkg…>` | Данные установленного пакета (`-v` перечисляет файлы) |
-| `--news [N\|all]` | Новости Arch Linux: без аргумента — список, `N` — прочитать запись, `all` — пометить всё прочитанным |
+| `--news [N\|all]` | Новости Arch Linux: без аргумента — список, `N` — прочитать запись, `all` — пометить всё прочитанным; лента кешируется на час |
 | `--select` | Добавить в world без установки |
 | `--deselect` | Убрать из world без удаления |
 | `--check-world` | Показать записи world, которых нет в системе или которые установлены неявно |

@@ -19,12 +19,63 @@ pub(crate) struct NewsItem {
     pub guid: String,
 }
 
-fn fetch_feed() -> Option<String> {
-    let text = crate::http::get(NEWS_FEED_URL, 10)?;
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
+/// A feed fetched less than this long ago is read from the cache instead.
+const FEED_MAX_AGE_SECS: u64 = 3600;
+
+fn feed_cache_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(std::path::Path::new(&home).join(".cache/aura-emerge/news.feed"))
+}
+
+/// The cached feed; with `max_age` only if it is not older than that.
+/// A symlink or anything else but a plain file is not used.
+fn cached_feed_at(path: &std::path::Path, max_age: Option<u64>) -> Option<String> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    if let Some(max) = max_age {
+        // A time in the future (clock change) counts as stale.
+        let age = md.modified().ok()?.elapsed().ok()?;
+        if age.as_secs() > max {
+            return None;
+        }
+    }
+    let text = fs::read_to_string(path).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn store_feed(text: &str) {
+    let Some(path) = feed_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_extension("feed.tmp");
+    if fs::write(&tmp, text).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// The news feed: from the cache when it is under an hour old, else from
+/// the network (and cached). When the network fails, an older cached copy
+/// is still better than nothing.
+fn fetch_feed(timeout_secs: u64) -> Option<String> {
+    let path = feed_cache_path();
+    if let Some(p) = &path
+        && let Some(text) = cached_feed_at(p, Some(FEED_MAX_AGE_SECS))
+    {
+        return Some(text);
+    }
+    match crate::http::get(NEWS_FEED_URL, timeout_secs) {
+        Some(text) if !text.trim().is_empty() => {
+            store_feed(&text);
+            Some(text)
+        }
+        _ => path.and_then(|p| cached_feed_at(&p, None)),
     }
 }
 
@@ -200,7 +251,8 @@ fn save_read_guids(guids: &std::collections::HashSet<String>) {
 
 /// Unread count for a pre-`-u` heads-up. `None` on failure (never blocks upgrade).
 pub(crate) fn unread_count_quiet() -> Option<usize> {
-    let xml = fetch_feed()?;
+    // Short timeout: this runs before a full upgrade and must not stall it.
+    let xml = fetch_feed(5)?;
     let mut items = parse_news(&xml);
     if items.len() > LIST_LIMIT {
         items.truncate(LIST_LIMIT);
@@ -212,7 +264,7 @@ pub(crate) fn unread_count_quiet() -> Option<usize> {
 /// `--news` arg: "" = list, "all" = mark all read, N = show item N.
 pub(crate) fn run_news(arg: &str) {
     println!("{} Fetching Arch Linux news...", ">>>".t_green().bold());
-    let Some(xml) = fetch_feed() else {
+    let Some(xml) = fetch_feed(10) else {
         eprintln!(">>> Error: could not fetch {}", NEWS_FEED_URL);
         std::process::exit(1);
     };
@@ -325,5 +377,52 @@ mod sanitize_tests {
     fn sanitize_collapses_newlines_so_guid_stays_one_line() {
         let forged = "legit-guid\nextra-forged-guid";
         assert_eq!(sanitize_text(forged), "legit-guid extra-forged-guid");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ae-news-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn age(path: &std::path::Path, secs: u64) {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_fresh_cache_is_used_a_stale_one_only_as_a_fallback() {
+        let d = temp("age");
+        let p = d.join("news.feed");
+        fs::write(&p, "<rss>x</rss>").unwrap();
+        age(&p, 60);
+        assert!(cached_feed_at(&p, Some(FEED_MAX_AGE_SECS)).is_some());
+        age(&p, 2 * FEED_MAX_AGE_SECS);
+        assert!(cached_feed_at(&p, Some(FEED_MAX_AGE_SECS)).is_none());
+        assert!(cached_feed_at(&p, None).is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn empty_missing_and_symlinked_caches_are_not_used() {
+        let d = temp("bad");
+        let p = d.join("news.feed");
+        assert!(cached_feed_at(&p, None).is_none());
+        fs::write(&p, "  \n").unwrap();
+        assert!(cached_feed_at(&p, None).is_none());
+        let real = d.join("real");
+        fs::write(&real, "<rss/>").unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(cached_feed_at(&link, None).is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 }

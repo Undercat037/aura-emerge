@@ -4,7 +4,7 @@ Pull requests are welcome, thank you.
 
 ## Pull requests
 
-- Target the `main` branch.
+- Target the `main` branch, dev in `nickname/dev`.
 - One PR per major change. Minor fixes can be grouped into a single PR.
 - Commit message format: `<gen>.<release>.<patch> TYPE: message`.
   - `gen`: architecture era (currently `3`).

@@ -355,6 +355,16 @@ impl Client {
         };
         self.request(&req, &mut |_| {})
     }
+
+    /// Installed packages that may be removed inside the *next*
+    /// transaction (install / upgrade / `-U`) to resolve a conflict.
+    /// Single use: the helper drops them when that request ends.
+    pub(crate) fn approve_removals(&mut self, names: &[String]) -> Result<(), ClientError> {
+        let req = Request::Approve {
+            names: names.to_vec(),
+        };
+        self.request(&req, &mut |_| {})
+    }
 }
 
 impl Drop for Client {

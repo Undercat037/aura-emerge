@@ -8,10 +8,11 @@ url="https://undercat037.github.io/aura-emerge/"
 # Github repo: https://github.com/Undercat037/aura-emerge
 # Gitlab repo: https://gitlab.com/Undercat037/aura-emerge
 license=('GPL-3.0-only')
-depends=('git' 'sudo' 'bubblewrap' 'pacman' 'gnupg')
+depends=('git' 'sudo' 'bubblewrap' 'pacman' 'gnupg' 'libalpm.so')
 optdepends=('devtools: for --abs support (pkgctl repo clone)'
             'ae-eselect: full eselect (profile, repository, world, cache, db) instead of the profile-only shim')
 makedepends=('rust' 'cargo')
+options=('!lto')
 conflicts=('portage' 'portage-git' 'eselect-git' 'aura-emerge')
 provides=('emerge' 'portageq' 'eselect' 'aura-emerge')
 install=aura-emerge.install

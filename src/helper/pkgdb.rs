@@ -8,6 +8,9 @@
 //!   `pkg start|done <name>`
 //!   `hook start|done pre|post`
 //!   `hook run <pos>/<total> <name> [<desc…>]`
+//!   `hook fail <hook|script> <name> <msg>` + `hook out <line>` (a hook or
+//!   install script failed, with its captured output) and `hook warn <text>`
+//!   (libalpm warning). Output of scripts that succeed is never sent.
 
 use std::fs;
 use std::io::{self};
@@ -51,15 +54,190 @@ fn capture_log(alpm: &Alpm) {
         if !level.contains(alpm::LogLevel::ERROR) {
             return;
         }
-        let m = msg.trim().to_string();
-        if let Ok(mut g) = LOG_ERRS.lock()
-            && !m.is_empty()
-            && g.len() < 16
-            && !g.contains(&m)
-        {
-            g.push(m);
-        }
+        capture_error(msg);
     });
+}
+
+/// Remembers one libalpm ERROR line for `log_suffix`.
+fn capture_error(msg: &str) {
+    let m = msg.trim().to_string();
+    if let Ok(mut g) = LOG_ERRS.lock()
+        && !m.is_empty()
+        && g.len() < 16
+        && !g.contains(&m)
+    {
+        g.push(m);
+    }
+}
+
+/// Installed packages the user approved for removal *inside* the next
+/// transaction, to resolve a conflict with an incoming package. They are
+/// used only when libalpm itself reports that very conflict, so this
+/// cannot remove anything the transaction does not already collide with.
+/// Single use: dropped when the request ends (`ApprovalScope`).
+static APPROVED_REMOVALS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `repo/name` of the packages the user agreed to have *replace* an
+/// installed one (`replaces=`). A replacement needs both halves: the
+/// installed package in `APPROVED_REMOVALS` and the exact replacer here,
+/// so the repo the user was shown is the repo that gets installed.
+static APPROVED_REPLACERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Replaces the approved sets. A bare name is an installed package that
+/// may be removed; a `repo/name` atom is a replacer that may be installed
+/// in place of an approved one.
+pub(crate) fn approve_removals(names: &[String]) {
+    let (Ok(mut rm), Ok(mut rep)) = (APPROVED_REMOVALS.lock(), APPROVED_REPLACERS.lock()) else {
+        return;
+    };
+    rm.clear();
+    rep.clear();
+    for n in names {
+        if n.is_empty() {
+            continue;
+        }
+        let (list, item) = if n.contains('/') {
+            (&mut *rep, n.as_str())
+        } else {
+            (&mut *rm, n.as_str())
+        };
+        if !list.iter().any(|x| x == item) {
+            list.push(item.to_string());
+        }
+    }
+}
+
+fn approved_replacers() -> std::collections::HashSet<String> {
+    APPROVED_REPLACERS
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn approved_removals() -> std::collections::HashSet<String> {
+    APPROVED_REMOVALS
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Forgets the approvals when a request ends, whatever its outcome.
+struct ApprovalScope;
+
+impl Drop for ApprovalScope {
+    fn drop(&mut self) {
+        if let Ok(mut g) = APPROVED_REMOVALS.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = APPROVED_REPLACERS.lock() {
+            g.clear();
+        }
+    }
+}
+
+/// What the running hook / install script printed, so that the output
+/// stays hidden unless it fails (then the front end shows it). Shared by
+/// the event and the log callback of one handle.
+#[derive(Default)]
+struct ScriptCtx {
+    /// `hook` or `script`, and the hook / package name.
+    kind: &'static str,
+    name: String,
+    /// Last lines of output of the current hook / script.
+    out: Vec<String>,
+    /// Warnings already sent (each one once).
+    warned: Vec<String>,
+}
+
+type SharedCtx = std::sync::Arc<std::sync::Mutex<ScriptCtx>>;
+
+/// Output lines kept per hook / script, and bytes per wire line.
+const CTX_LINES: usize = 40;
+const WIRE_TEXT_MAX: usize = 300;
+
+/// Printable ASCII only, so script output can neither break the line
+/// protocol nor carry terminal escapes to the front end.
+fn wire_text(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(WIRE_TEXT_MAX)
+        .collect();
+    out = out.trim_end().to_string();
+    out
+}
+
+fn ctx_begin(ctx: &SharedCtx, kind: &'static str, name: &str) {
+    if let Ok(mut c) = ctx.lock() {
+        c.kind = kind;
+        c.name = wire_text(name).replace(' ', "_");
+        c.out.clear();
+    }
+}
+
+fn ctx_push_line(ctx: &SharedCtx, line: &str) {
+    let l = line.trim_end();
+    if l.is_empty() {
+        return;
+    }
+    if let Ok(mut c) = ctx.lock() {
+        if c.out.len() >= CTX_LINES {
+            c.out.remove(0);
+        }
+        c.out.push(wire_text(l));
+    }
+}
+
+/// A libalpm ERROR that means the script it just ran did not succeed.
+fn is_script_failure(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("command failed to execute correctly")
+        || m.contains("command terminated by signal")
+        || m.contains("call to execv failed")
+        || m.contains("could not execute")
+}
+
+/// `hook fail <hook|script> <name> <message>` plus the captured output
+/// as `hook out <line>` lines.
+fn send_script_failure(tx: &mpsc::Sender<String>, ctx: &SharedCtx, msg: &str) {
+    let (kind, name, out) = match ctx.lock() {
+        Ok(mut c) => {
+            let kind = if c.kind.is_empty() { "hook" } else { c.kind };
+            let name = if c.name.is_empty() {
+                "?".to_string()
+            } else {
+                c.name.clone()
+            };
+            (kind, name, std::mem::take(&mut c.out))
+        }
+        Err(_) => ("hook", "?".to_string(), Vec::new()),
+    };
+    let _ = tx.send(format!("hook fail {} {} {}", kind, name, wire_text(msg)));
+    for l in out {
+        let _ = tx.send(format!("hook out {}", l));
+    }
+}
+
+/// libalpm WARNING lines, each sent once. The `.pacnew` / `.pacsave`
+/// notices are skipped: those have their own `conf` event.
+fn send_warning(tx: &mpsc::Sender<String>, ctx: &SharedCtx, msg: &str) {
+    let m = wire_text(msg);
+    if m.is_empty() || m.contains(" installed as ") || m.contains(" saved as ") {
+        return;
+    }
+    if let Ok(mut c) = ctx.lock() {
+        if c.warned.len() >= 24 || c.warned.contains(&m) {
+            return;
+        }
+        c.warned.push(m.clone());
+    }
+    let _ = tx.send(format!("hook warn {}", m));
 }
 
 /// ` (line; line)` with the captured log errors, or "".
@@ -141,16 +319,40 @@ fn open() -> io::Result<super::signals::Tracked> {
 }
 
 /// Register every required HookDir if not already present (idempotent).
+///
+/// Order matters: for a hook of the same name the **last** directory wins
+/// (pacman.conf(5)), and pacman registers the package directory
+/// (`/usr/share/libalpm/hooks/`) first so that `/etc/pacman.d/hooks/` can
+/// override it. So a missing package directory goes to the front, the
+/// configured ones keep their order, and the other missing ones follow.
 fn ensure_hook_dirs(alpm: &mut Alpm) {
     let existing: Vec<String> = alpm.hookdirs().iter().map(|s| s.to_string()).collect();
-    for dir in REQUIRED_HOOK_DIRS {
-        let already = existing
-            .iter()
-            .any(|e| e.trim_end_matches('/') == dir.trim_end_matches('/'));
-        if !already {
-            let _ = alpm.add_hookdir(*dir);
+    let ordered = hook_dir_order(&existing);
+    if ordered != existing {
+        let _ = alpm.set_hookdirs(ordered.iter().map(|s| s.as_str()));
+    }
+}
+
+/// Pure ordering rule of `ensure_hook_dirs`.
+fn hook_dir_order(existing: &[String]) -> Vec<String> {
+    let has = |list: &[String], dir: &str| {
+        list.iter()
+            .any(|e| e.trim_end_matches('/') == dir.trim_end_matches('/'))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (i, dir) in REQUIRED_HOOK_DIRS.iter().enumerate() {
+        // Index 0 is the package directory: first, before the configured.
+        if i == 0 && !has(existing, dir) {
+            out.push((*dir).to_string());
         }
     }
+    out.extend(existing.iter().cloned());
+    for dir in REQUIRED_HOOK_DIRS.iter().skip(1) {
+        if !has(&out, dir) {
+            out.push((*dir).to_string());
+        }
+    }
+    out
 }
 
 /// New-side package name of an install/upgrade step (removes are skipped
@@ -163,6 +365,39 @@ fn op_name(op: alpm::PackageOperation) -> Option<String> {
         }
         P::Remove(_) => None,
     }
+}
+
+/// Package of any step, removals included (install scripts run on those
+/// too, and a failing one has to be named).
+fn op_target(op: alpm::PackageOperation) -> String {
+    use alpm::PackageOperation as P;
+    match op {
+        P::Install(p) | P::Upgrade(p, _) | P::Reinstall(p, _) | P::Downgrade(p, _) => {
+            p.name().to_string()
+        }
+        P::Remove(p) => p.name().to_string(),
+    }
+}
+
+/// `replaces=`: for each installed package a newer sync package says it
+/// replaces, libalpm asks once. With no answer function it says No, which
+/// is why replaces never applied. Yes only for a pair the user approved
+/// (`approve_removals`): the installed package *and* the `repo/name` of
+/// the replacer they were shown. libalpm asks about every repo that has a
+/// package with a `replaces`, also ones shadowed by a higher-priority repo
+/// or masked; those keep the default No.
+fn answer_replace_questions(alpm: &Alpm) {
+    let data = (approved_removals(), approved_replacers());
+    alpm.set_question_cb(data, |q, data| {
+        if let alpm::Question::Replace(r) = q.question() {
+            let (old_ok, new_ok) = &*data;
+            let old = r.oldpkg().name().to_string();
+            let new = format!("{}/{}", r.newdb().name(), r.newpkg().name());
+            if old_ok.contains(&old) && new_ok.contains(&new) {
+                r.set_replace(true);
+            }
+        }
+    });
 }
 
 /// Wire libalpm package + hook events onto `tx` (non-blocking best-effort).
@@ -213,11 +448,36 @@ fn wire_events(alpm: &mut Alpm, tx: mpsc::Sender<String>) {
             }
         },
     );
-    alpm.set_event_cb((), move |ev, _| match ev.event() {
+    // Hook and install-script output stays hidden (the front end only
+    // draws progress lines), but a failure is reported with that output:
+    // `hook fail <hook|script> <name> <msg>`, `hook out <line>`, and
+    // libalpm warnings as `hook warn <text>`.
+    let ctx: SharedCtx = SharedCtx::default();
+    let log_tx = tx.clone();
+    alpm.set_log_cb(ctx.clone(), move |level, msg, ctx| {
+        let m = msg.trim();
+        if m.is_empty() {
+            return;
+        }
+        if level.contains(alpm::LogLevel::ERROR) {
+            capture_error(m);
+            if is_script_failure(m) {
+                send_script_failure(&log_tx, ctx, m);
+            }
+        } else if level.contains(alpm::LogLevel::WARNING) {
+            send_warning(&log_tx, ctx, m);
+        }
+    });
+    alpm.set_event_cb(ctx, move |ev, ctx| match ev.event() {
         alpm::Event::PackageOperationStart(e) => {
+            ctx_begin(ctx, "script", &op_target(e.operation()));
             if let Some(n) = op_name(e.operation()) {
                 let _ = tx.send(format!("pkg start {}", n));
             }
+        }
+        // Output lines of install scripts and hooks.
+        alpm::Event::ScriptletInfo(e) => {
+            ctx_push_line(ctx, e.line());
         }
         alpm::Event::PackageOperationDone(e) => {
             if let Some(n) = op_name(e.operation()) {
@@ -240,6 +500,7 @@ fn wire_events(alpm: &mut Alpm, tx: mpsc::Sender<String>) {
         }
         alpm::Event::HookRunStart(e) => {
             let name = e.name();
+            ctx_begin(ctx, "hook", name);
             let pos = e.position();
             let total = e.total();
             let line = match e.desc().filter(|d| !d.is_empty()) {
@@ -674,6 +935,7 @@ pub(crate) fn sysupgrade(
     use std::sync::mpsc;
 
     ensure_auto_sync()?;
+    let _scope = ApprovalScope;
     std::thread::scope(|s| {
         let (tx, rx) = mpsc::channel::<String>();
         let worker = s.spawn(move || {
@@ -708,6 +970,7 @@ fn sysupgrade_in_with(
     let mut moved: Vec<(String, String)> = Vec::new();
     let res = loop {
         wire_events(alpm, tx.clone());
+        answer_replace_questions(alpm);
         if let Err(e) = alpm.trans_init(TransFlag::NONE) {
             break Err(fail(format!("db lock: {}", e)));
         }
@@ -776,6 +1039,7 @@ pub(crate) fn install(
     emit: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
     ensure_auto_sync()?;
+    let _scope = ApprovalScope;
     let names = names.to_vec();
     with_live_events(emit, move |tx| {
         let mut alpm = open()?;
@@ -902,6 +1166,7 @@ pub(crate) fn install_files(
     emit: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
     ensure_auto_sync()?;
+    let _scope = ApprovalScope;
     let mut stage = Stage::create()?;
     let paths = stage.copy_specs(specs)?;
     with_live_events(emit, move |tx| {
@@ -1213,9 +1478,12 @@ fn prepare_and_commit(
         return Ok(());
     }
 
-    // When `resolve_conflicts` is set (frontend already asked / noconfirm),
-    // auto-remove the installed side of each conflict and re-prepare.
-    // Otherwise return a detailed error for the frontend to prompt on.
+    // When `resolve_conflicts` is set (`-U` after its question) the
+    // installed side of each conflict is removed in this very transaction
+    // and the prepare is retried. Otherwise only the packages the user
+    // approved (`approve_removals`) are removed that way; any other
+    // conflict returns a detailed error for the frontend to ask about.
+    // Nothing is removed unless the whole transaction commits.
     for _attempt in 0..6u8 {
         use std::collections::HashSet;
         let add_names: HashSet<String> = alpm
@@ -1278,7 +1546,8 @@ fn prepare_and_commit(
         let Some(pairs) = conflicts else {
             return Err(fail(detail));
         };
-        if !resolve_conflicts {
+        let approved = approved_removals();
+        if !resolve_conflicts && approved.is_empty() {
             return Err(fail(detail));
         }
 
@@ -1291,6 +1560,9 @@ fn prepare_and_commit(
         for (n1, _v1, n2, _v2) in &pairs {
             for name in [n1.as_str(), n2.as_str()] {
                 if add_names.contains(name) || rm_names.contains(name) {
+                    continue;
+                }
+                if !resolve_conflicts && !approved.contains(name) {
                     continue;
                 }
                 let Ok(pkg) = alpm.localdb().pkg(name) else {
@@ -1333,6 +1605,17 @@ fn format_conflict_msg(
 }
 
 /// Short one-liner for non-conflict prepare failures; the wire caps it anyway.
+/// This program links libalpm (`depends=('libalpm.so')`). When an upgrade
+/// would move that soname, libalpm refuses it with an unsatisfied
+/// `libalpm.so=N-64`; say what to do instead of leaving the bare list.
+fn libalpm_hint(needs: &[String]) -> Option<&'static str> {
+    needs.iter().any(|n| n.starts_with("libalpm.so")).then_some(
+        "libalpm changes with this upgrade and aura-emerge was built against the old one: \
+         rebuild or update aura-emerge first (its AUR package, or `make deltainst` from the \
+         source), then run the upgrade again; until then use `pacman -Syu`",
+    )
+}
+
 fn prepare_msg_other(e: &alpm::PrepareError) -> String {
     match e.data() {
         Some(PrepareData::UnsatisfiedDeps(list)) => {
@@ -1342,7 +1625,11 @@ fn prepare_msg_other(e: &alpm::PrepareError) -> String {
                 .map(|d| format!("{} needs {}", d.target(), d.depend()))
                 .collect();
             if !top.is_empty() {
-                return format!("unsatisfied: {}", top.join(", "));
+                let needs: Vec<String> = list.iter().map(|d| d.depend().to_string()).collect();
+                return match libalpm_hint(&needs) {
+                    Some(h) => format!("unsatisfied: {} ({})", top.join(", "), h),
+                    None => format!("unsatisfied: {}", top.join(", ")),
+                };
             }
         }
         Some(PrepareData::PkgInvalidArch(list)) => {
@@ -1666,6 +1953,84 @@ mod tests {
         sync_in(&mut handle(), true).unwrap();
     }
 
+    /// Serves `body` on 127.0.0.1 for every GET. With `need_ua` a request
+    /// without a User-Agent header gets a 403 and an HTML page, like a
+    /// mirror behind a firewall. Returns the port.
+    fn serve_db(body: Vec<u8>, need_ua: bool) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&req).to_lowercase();
+                let has_ua = head.lines().any(|l| l.starts_with("user-agent:"));
+                let (status, payload): (&str, Vec<u8>) = if need_ua && !has_ua {
+                    ("403 Forbidden", b"<html>blocked</html>".to_vec())
+                } else {
+                    ("200 OK", body.clone())
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    payload.len()
+                );
+                let _ = s.write_all(&payload);
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_mirror_that_wants_a_user_agent_gets_ours() {
+        let fx = Fixture::new("ua", &[]);
+        fs::create_dir_all(fx.root.join("db/sync")).unwrap();
+        let repo = fx.root.join("repo");
+        let entry = repo.join("src/foo-1.0-1");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("desc"), "%NAME%\nfoo\n\n%VERSION%\n1.0-1\n\n").unwrap();
+        let st = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(repo.join("test.db"))
+            .arg("-C")
+            .arg(repo.join("src"))
+            .arg("foo-1.0-1")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let port = serve_db(fs::read(repo.join("test.db")).unwrap(), true);
+        let url = format!("http://127.0.0.1:{}", port);
+        let sync = || {
+            let mut h = fx.handle();
+            h.register_syncdb_mut("test", SigLevel::NONE)
+                .unwrap()
+                .add_server(url.clone())
+                .unwrap();
+            let _ = sync_in(&mut h, true);
+        };
+        let db = fx.root.join("db/sync/test.db");
+
+        // Without the variable the mirror says 403 and no db lands.
+        // SAFETY: only this test touches HTTP_USER_AGENT.
+        unsafe { std::env::remove_var("HTTP_USER_AGENT") };
+        sync();
+        assert!(!db.exists(), "the strict mirror should have refused");
+
+        // With the helper's own User-Agent (what clean_env sets) it works.
+        unsafe { std::env::set_var("HTTP_USER_AGENT", crate::helper::guard::user_agent()) };
+        sync();
+        assert!(db.exists(), "the db should arrive with a User-Agent");
+    }
+
     #[test]
     fn sync_with_held_lock_is_an_error() {
         let fx = Fixture::new("synclock", &[]);
@@ -1915,5 +2280,131 @@ mod tests {
             "sync: failed to retrieve some files (blackarch: signature from \"x\" is invalid)"
         ));
         assert!(!mirror_problem("db lock: unable to lock database"));
+    }
+
+    fn v(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn hook_dirs_put_the_package_dir_first() {
+        // pacman.conf expanded to /etc/pacman.d/hooks/ only: the package
+        // directory must come before it, so /etc can override it.
+        assert_eq!(
+            hook_dir_order(&v(&["/etc/pacman.d/hooks/"])),
+            v(&[
+                "/usr/share/libalpm/hooks/",
+                "/etc/pacman.d/hooks/",
+                "/etc/portage/hooks/"
+            ])
+        );
+        // Nothing configured at all.
+        assert_eq!(
+            hook_dir_order(&[]),
+            v(&[
+                "/usr/share/libalpm/hooks/",
+                "/etc/pacman.d/hooks/",
+                "/etc/portage/hooks/"
+            ])
+        );
+    }
+
+    #[test]
+    fn hook_dirs_keep_the_configured_order() {
+        // Already in pacman's order (trailing slash or not): unchanged.
+        let ok = v(&[
+            "/usr/share/libalpm/hooks",
+            "/etc/pacman.d/hooks/",
+            "/etc/portage/hooks/",
+        ]);
+        assert_eq!(hook_dir_order(&ok), ok);
+        // A custom dir stays between the package dir and the extras.
+        assert_eq!(
+            hook_dir_order(&v(&["/usr/share/libalpm/hooks/", "/opt/hooks/"])),
+            v(&[
+                "/usr/share/libalpm/hooks/",
+                "/opt/hooks/",
+                "/etc/pacman.d/hooks/",
+                "/etc/portage/hooks/"
+            ])
+        );
+    }
+
+    #[test]
+    fn wire_text_is_one_safe_ascii_line() {
+        assert_eq!(wire_text("a\x1b[31mb\nc"), "a?[31mb?c");
+        assert_eq!(wire_text("caf\u{e9}  "), "caf?");
+        assert!(wire_text(&"x".repeat(5000)).len() <= WIRE_TEXT_MAX);
+        // What goes on the wire must pass the protocol's own check.
+        assert!(validate::line(&format!("hook out {}", wire_text("\x07 \u{202e}evil"))).is_ok());
+    }
+
+    #[test]
+    fn script_failures_are_told_from_other_errors() {
+        assert!(is_script_failure("command failed to execute correctly"));
+        assert!(is_script_failure(
+            "Command terminated by signal 11: Segmentation fault"
+        ));
+        assert!(!is_script_failure("could not lock database"));
+    }
+
+    #[test]
+    fn script_output_is_kept_and_sent_only_on_failure() {
+        let ctx = SharedCtx::default();
+        let (tx, rx) = mpsc::channel::<String>();
+        ctx_begin(&ctx, "hook", "60-depmod");
+        ctx_push_line(&ctx, "depmod: WARNING: could not open modules.order");
+        ctx_push_line(&ctx, "   ");
+        send_script_failure(&tx, &ctx, "command failed to execute correctly");
+        // The buffer is consumed: a second failure repeats no old output.
+        send_script_failure(&tx, &ctx, "command failed to execute correctly");
+        let got: Vec<String> = rx.try_iter().collect();
+        assert_eq!(
+            got,
+            v(&[
+                "hook fail hook 60-depmod command failed to execute correctly",
+                "hook out depmod: WARNING: could not open modules.order",
+                "hook fail hook 60-depmod command failed to execute correctly",
+            ])
+        );
+    }
+
+    #[test]
+    fn warnings_are_sent_once_and_pacnew_notices_skipped() {
+        let ctx = SharedCtx::default();
+        let (tx, rx) = mpsc::channel::<String>();
+        send_warning(&tx, &ctx, "directory permissions differ on /srv/x");
+        send_warning(&tx, &ctx, "directory permissions differ on /srv/x");
+        send_warning(&tx, &ctx, "/etc/foo.conf installed as /etc/foo.conf.pacnew");
+        let got: Vec<String> = rx.try_iter().collect();
+        assert_eq!(
+            got,
+            v(&["hook warn directory permissions differ on /srv/x"])
+        );
+    }
+
+    #[test]
+    fn approvals_are_bare_and_single_use() {
+        {
+            let _scope = ApprovalScope;
+            // Bare names may be removed; `repo/name` atoms are replacers.
+            approve_removals(&v(&["extra/jack2", "jack2", "old-pkg"]));
+            let a = approved_removals();
+            assert_eq!(a.len(), 2);
+            assert!(a.contains("jack2") && a.contains("old-pkg"));
+            let r = approved_replacers();
+            assert_eq!(r.len(), 1);
+            assert!(r.contains("extra/jack2"));
+        }
+        assert!(approved_removals().is_empty());
+        assert!(approved_replacers().is_empty());
+    }
+
+    #[test]
+    fn libalpm_soname_break_gets_a_hint() {
+        assert!(libalpm_hint(&v(&["libalpm.so=16-64"])).is_some());
+        assert!(libalpm_hint(&v(&["glibc>=2.40", "libalpm.so=17-64"])).is_some());
+        assert!(libalpm_hint(&v(&["libalpmfoo", "glibc"])).is_none());
+        assert!(libalpm_hint(&[]).is_none());
     }
 }
