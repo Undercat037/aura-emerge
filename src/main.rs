@@ -1364,8 +1364,17 @@ pub(crate) fn sync_dbs(force: bool) -> bool {
         if force { " (force refresh)" } else { "" }
     );
     let names = alpm_db::sync_db_names();
-    let tty = std::io::stdout().is_terminal();
     let n = names.len();
+    // Answer the sudo prompt BEFORE the live table is drawn: the prompt
+    // plus the Enter after the password scroll the terminal, so every
+    // cursor-relative rewrite would land one line too low (duplicated
+    // `name...` / `name... done` lines). If the helper cannot start, the
+    // sync call below reports the same error.
+    let _ = rootops::ensure_helper();
+    // The live table needs the whole list on screen: cursor-up cannot
+    // reach lines that already scrolled out.
+    let fits = crate::progress::term_rows().is_some_and(|rows| n + 2 <= rows);
+    let tty = std::io::stdout().is_terminal() && fits;
     let mut states: Vec<Option<String>> = vec![None; n];
     if tty {
         for name in &names {
