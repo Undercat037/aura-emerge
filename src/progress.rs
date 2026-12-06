@@ -617,6 +617,18 @@ fn load_avg() -> String {
     format!("Load avg: {}, {}, {}", f(v[0]), f(v[1]), f(v[2]))
 }
 
+/// Terminal height in rows; `None` when stdout is not a terminal.
+pub(crate) fn term_rows() -> Option<usize> {
+    // SAFETY: plain ioctl on stdout into a zeroed winsize.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_row > 0 {
+        Some(ws.ws_row as usize)
+    } else {
+        None
+    }
+}
+
 fn term_cols() -> usize {
     // SAFETY: plain ioctl on stdout into a zeroed winsize.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };

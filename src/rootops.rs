@@ -213,6 +213,14 @@ pub(crate) fn install_ex(
     .map_err(|e| e.to_string())
 }
 
+/// Starts the helper now if it is not running yet, so the (single) sudo
+/// prompt is answered before the caller draws anything it wants to
+/// rewrite in place: the password prompt and the Enter that follows
+/// scroll the terminal and break cursor-relative redraws.
+pub(crate) fn ensure_helper() -> Result<(), String> {
+    with_helper(|_| Ok(())).map_err(|e| e.to_string())
+}
+
 /// Refresh sync dbs (`-Sy` / `-Syy` when force).
 pub(crate) fn sync(force: bool, on_event: &mut dyn FnMut(&str)) -> Result<(), String> {
     with_helper(|c| c.sync(force, on_event)).map_err(|e| e.to_string())
