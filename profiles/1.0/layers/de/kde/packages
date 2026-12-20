@@ -1,0 +1,7 @@
+# KDE Plasma, minimal: workspace + desktop, konsole, dolphin. No discover/extras.
+# Shared DE layer (init-neutral). The display manager
+# packages live in 1.0/<init>/desktop/de/kde.
+*plasma-workspace
+*plasma-desktop
+*konsole
+*dolphin

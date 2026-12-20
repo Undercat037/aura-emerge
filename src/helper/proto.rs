@@ -27,6 +27,8 @@ pub(crate) enum ProtoError {
     Framing(&'static str),
     /// Message was well-framed but its content is wrong.
     Syntax(&'static str),
+    /// `svcctl`: more units than `validate::MAX_UNITS`.
+    TooManyUnits,
     UnknownVerb,
     Invalid(Reject),
 }
@@ -40,6 +42,7 @@ impl fmt::Display for ProtoError {
             ProtoError::BadUtf8 => write!(f, "invalid utf-8"),
             ProtoError::Framing(m) => write!(f, "framing: {}", m),
             ProtoError::Syntax(m) => write!(f, "syntax: {}", m),
+            ProtoError::TooManyUnits => write!(f, "too many units"),
             ProtoError::UnknownVerb => write!(f, "unknown verb"),
             ProtoError::Invalid(r) => write!(f, "invalid value: {:?}", r),
         }
@@ -144,6 +147,14 @@ pub(crate) enum Request {
     Approve {
         names: Vec<String>,
     },
+    /// Enable / disable init services and sockets (profile-switch
+    /// migration). `kind` is one of `validate::INIT_KINDS`; every `unit`
+    /// passes `validate::unit_name` (never a path, never an option).
+    SvcCtl {
+        enable: bool,
+        kind: String,
+        units: Vec<String>,
+    },
     /// One line appended to a whitelisted file.
     Append {
         target: Target,
@@ -221,6 +232,20 @@ impl Request {
                 let mut a = vec![uid.to_string(), gid.to_string(), dest.clone()];
                 a.extend(files.iter().cloned());
                 ("copyout", a)
+            }
+            Request::SvcCtl {
+                enable,
+                kind,
+                units,
+            } => {
+                let mut a = vec![if *enable {
+                    "enable".to_string()
+                } else {
+                    "disable".to_string()
+                }];
+                a.push(kind.clone());
+                a.extend(units.iter().cloned());
+                ("svcctl", a)
             }
             Request::Append { target, line } => {
                 ("append", vec![target.id().to_string(), line.clone()])
@@ -360,6 +385,33 @@ impl Request {
                     gid,
                     dest,
                     files,
+                })
+            }
+            "svcctl" => {
+                let [en, kind, rest @ ..] = args.as_slice() else {
+                    return Err(ProtoError::Syntax("svcctl wants action, kind, units"));
+                };
+                let enable = match en.as_str() {
+                    "enable" => true,
+                    "disable" => false,
+                    _ => return Err(ProtoError::Syntax("svcctl: bad action")),
+                };
+                if !validate::init_kind(kind) {
+                    return Err(ProtoError::Syntax("svcctl: bad init kind"));
+                }
+                if rest.is_empty() {
+                    return Err(ProtoError::Syntax("svcctl: no units"));
+                }
+                if rest.len() > validate::MAX_UNITS {
+                    return Err(ProtoError::TooManyUnits);
+                }
+                for u in rest {
+                    validate::unit_name(u)?;
+                }
+                Ok(Request::SvcCtl {
+                    enable,
+                    kind: kind.clone(),
+                    units: rest.to_vec(),
                 })
             }
             "append" => {

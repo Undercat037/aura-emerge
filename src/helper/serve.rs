@@ -88,6 +88,11 @@ pub(crate) trait Backend {
     fn approve_removals(&mut self, _names: &[String]) -> io::Result<()> {
         Ok(())
     }
+    /// Enable / disable init services and sockets (profile-switch
+    /// migration; see `svcctl`).
+    fn svc_ctl(&mut self, _enable: bool, _kind: &str, _units: &[String]) -> io::Result<()> {
+        unsupported()
+    }
 }
 
 /// The real thing.
@@ -177,6 +182,10 @@ impl Backend for Real {
         pkgdb::approve_removals(names);
         Ok(())
     }
+
+    fn svc_ctl(&mut self, enable: bool, kind: &str, units: &[String]) -> io::Result<()> {
+        super::svcctl::ctl(enable, kind, units)
+    }
 }
 
 fn dispatch<B: Backend, W: Write>(be: &mut B, req: &Request, out: &mut W) -> io::Result<()> {
@@ -216,6 +225,11 @@ fn dispatch<B: Backend, W: Write>(be: &mut B, req: &Request, out: &mut W) -> io:
         Request::SetReason { explicit, names } => be.set_reason(*explicit, names),
         Request::Unmask { atoms } => be.set_unmask(atoms),
         Request::Approve { names } => be.approve_removals(names),
+        Request::SvcCtl {
+            enable,
+            kind,
+            units,
+        } => be.svc_ctl(*enable, kind, units),
         Request::CopyOut {
             uid,
             gid,

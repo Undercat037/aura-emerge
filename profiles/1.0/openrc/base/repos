@@ -1,0 +1,11 @@
+# Repos this profile expects to be configured (checked on --set-profile
+# with an INIT= change: the plan warns about missing/unneeded repos and
+# about stale keys/mirrorlists). Edit per channel as needed.
+system
+world
+galaxy
+lib32
+
+# Repo provision: keyrings and mirrorlists. Missing packages are flagged
+# in the switch plan and installed best-effort (warning only on failure).
+provision: artix-keyring artix-mirrorlist

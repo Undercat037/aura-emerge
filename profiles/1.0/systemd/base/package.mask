@@ -1,0 +1,15 @@
+# Rival init systems and their plumbing, masked by this profile.
+# Unmask here (or in /etc/portage/package.unmask) only if you really
+# want a second init stack installed.
+openrc
+sysvinit
+eudev
+elogind
+runit
+runit-rc
+s6
+s6-rc
+s6-scripts
+dinit
+dinit-rc
+66

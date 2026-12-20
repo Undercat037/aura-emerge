@@ -1,0 +1,6 @@
+# Profile package set of your custom profile.
+# `*pkg` = @system (protected from --depclean / -C), bare name = extra.
+# Examples (uncomment):
+# *mesa
+# *networkmanager
+# noctalia

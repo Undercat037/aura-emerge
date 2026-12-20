@@ -263,6 +263,40 @@ pub(crate) fn line(s: &str) -> Result<&str, Reject> {
     Ok(s)
 }
 
+/// Init systems AE knows for profile switching (`INIT=` / `svcctl`).
+pub(crate) const INIT_KINDS: [&str; 5] = ["systemd", "openrc", "runit", "s6", "dinit"];
+
+/// True for a known init-system kind id (wire form of `Request::SvcCtl`).
+pub(crate) fn init_kind(s: &str) -> bool {
+    INIT_KINDS.contains(&s)
+}
+
+/// Max init service units in one `svcctl` request.
+pub(crate) const MAX_UNITS: usize = 64;
+
+/// Unit / script name of an init service (profile `services` files and the
+/// `svcctl` wire verb). One component, never a path: charset
+/// `[A-Za-z0-9@._+-]`, no leading `.`/`-`, ≤ 128 bytes, no controls.
+pub(crate) fn unit_name(s: &str) -> Result<&str, Reject> {
+    if s.is_empty() {
+        return Err(Reject::Empty);
+    }
+    if s.len() > 128 {
+        return Err(Reject::TooLong);
+    }
+    if s.chars().any(|c| c.is_control() || is_bidi_or_zw(c)) {
+        return Err(Reject::BadChar);
+    }
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '+' | '-');
+    if !s.chars().all(ok) {
+        return Err(Reject::BadChar);
+    }
+    if s.starts_with('.') || s.starts_with('-') {
+        return Err(Reject::BadShape);
+    }
+    Ok(s)
+}
+
 /// Suffixes AE Force leaves next to a file (also as `<ext>.<n>`).
 pub(crate) const AE_FORCE_EXT: &str = ".aeforce";
 pub(crate) const AE_NEW_EXT: &str = ".aenew";

@@ -1,0 +1,7 @@
+# Intel iGPU/CPU + NVIDIA dGPU, open kernel modules.
+*mesa
+*vulkan-intel
+*intel-media-driver
+*nvidia-open
+*nvidia-utils
+*nvidia-settings

@@ -1,0 +1,3 @@
+# noctalia shell v5 (package `noctalia`; quickshell was dropped upstream, `noctalia-shell` is the outdated pre-v5 package). Rides on layers/wm/niri: see the optional desktop/wm/niri/noctalia add-on leaves.
+# Shared shell layer (init-neutral); rides on layers/wm/<wm>.
+*noctalia

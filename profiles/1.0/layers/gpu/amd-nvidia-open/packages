@@ -1,0 +1,6 @@
+# AMD iGPU/CPU + NVIDIA dGPU, open kernel modules.
+*mesa
+*vulkan-radeon
+*nvidia-open
+*nvidia-utils
+*nvidia-settings

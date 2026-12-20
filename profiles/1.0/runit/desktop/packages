@@ -1,0 +1,9 @@
+# Desktop session on top of the base profile.
+*mesa
+*pipewire
+*wireplumber
+*sddm
+*networkmanager
+*networkmanager-runit
+# logind/session management without systemd
+*elogind

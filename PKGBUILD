@@ -16,7 +16,15 @@ options=('!lto')
 conflicts=('portage' 'portage-git' 'eselect-git' 'aura-emerge')
 provides=('emerge' 'portageq' 'eselect' 'aura-emerge')
 install=aura-emerge.install
-backup=('etc/portage/world' 'etc/portage/ae-repos.conf' 'etc/portage/repos.conf/99example.conf')
+backup=('etc/portage/world' 'etc/portage/ae-repos.conf' 'etc/portage/repos.conf/99example.conf'
+        # custom/ is the user zone: seed files are backup= entries, so a
+        # package upgrade never overwrites user edits (new version lands
+        # as .pacnew). Files the user adds (e.g. cp of another profile)
+        # are not owned by the package at all and stay untouched.
+        'var/db/portage/profiles/1.0/custom/base/parent'
+        'var/db/portage/profiles/1.0/custom/base/packages'
+        'var/db/portage/profiles/1.0/custom/base/make.defaults'
+        'var/db/portage/profiles/1.0/custom/base/services')
 source=()
 sha256sums=()
 
@@ -113,6 +121,16 @@ package() {
   install -Dm644 comp.bash "$pkgdir/usr/share/bash-completion/completions/emerge"
   install -Dm644 comp.zsh "$pkgdir/usr/share/zsh/site-functions/_emerge"
   install -Dm644 comp.fish "$pkgdir/usr/share/fish/vendor_completions.d/emerge.fish"
+
+  # profile tree (1.0/<init>/{base,desktop,server}, layers/de + layers/gpu
+  # components, custom/ user zone) for --list-profiles / --set-profile /
+  # eselect profile set, incl. the init migration data (init.packages,
+  # services, make.defaults INIT=, repos + provision)
+  if [[ -d profiles/1.0 ]]; then
+    install -dm755 "$pkgdir/var/db/portage/profiles"
+    cp -r profiles/1.0 "$pkgdir/var/db/portage/profiles/"
+    install -Dm644 profiles/README.md "$pkgdir/usr/share/doc/$pkgname/profiles-README.md"
+  fi
 
   # eselect shim (profile module only). post_install links it into
   # /usr/local only when no real eselect (aura-emerge-eselect) is installed, so

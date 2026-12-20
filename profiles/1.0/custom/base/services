@@ -1,0 +1,3 @@
+# Canonical service map of your custom profile (same format as base):
+# canonical name = units under this profile's init.
+# NetworkManager = NetworkManager.service

@@ -1,0 +1,9 @@
+# LXQt, minimal: session, panel, config, globalkeys, notificationd, runner.
+# Shared DE layer (init-neutral). The display manager
+# packages live in 1.0/<init>/desktop/de/lxqt.
+*lxqt-session
+*lxqt-panel
+*lxqt-config
+*lxqt-globalkeys
+*lxqt-notificationd
+*lxqt-runner

@@ -1,0 +1,5 @@
+# Init system of this profile. AE reads it for profile switching:
+# switching to a profile with another INIT= runs the init migration
+# plan (old stack out, new stack in, services/sockets moved).
+INIT=dinit
+ARCH=amd64

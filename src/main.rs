@@ -20,6 +20,7 @@ mod config;
 mod conflict;
 mod helper;
 mod hold;
+mod init;
 mod logbook;
 mod mask;
 mod news;
@@ -204,7 +205,9 @@ PROTECT AND FREEZE
     package.protect lists packages that must never be removed (-C, -c,
     --prune, conflict removals). package.freeze (and EMERGE_FREEZE in
     make.conf) holds packages at the installed version during -u, AUR/ABS
-    rebuilds included. Syntax is that of package.mask.
+    rebuilds included. Syntax is that of package.mask. A one-time
+    exemption: UNFREEZE='atom' emerge -u pkg lifts the freeze for that
+    run only, the same way UNMASK='atom' overrides package.mask.
 
 PROFILES
     /etc/portage/make.profile points at a profile directory (Portage
@@ -331,7 +334,8 @@ FILES
     /etc/portage/package.unmask             Exceptions to package.mask (and profile masks);
                                             one-time via UNMASK='atom' emerge …
     /etc/portage/package.protect            Never-remove list (-C/-c/--prune/conflicts)
-    /etc/portage/package.freeze             Never-upgrade list (-u; EMERGE_FREEZE in make.conf)
+    /etc/portage/package.freeze             Never-upgrade list (-u; EMERGE_FREEZE in
+                                            make.conf; one-time via UNFREEZE='atom' emerge …)
     /etc/portage/make.profile               Symlink to active profile (packages, package.mask)
     /etc/portage/ae-repos.conf              Pacman Include for the local repos ae-aur/ae-abs/ae-local
                                             (FEATURES=localrepo; see LOCAL REPOS)
@@ -1212,7 +1216,9 @@ fn eselect_shim() -> i32 {
                     eprintln!("Usage: eselect profile set <number|path>");
                     return 1;
                 };
-                match crate::profile::set_profile(spec) {
+                // Same entry as --set-profile: init-aware switch with
+                // the migration plan (never pretend from the shim).
+                match crate::init::set_profile(spec, false) {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("!!! {}", e);
@@ -1734,8 +1740,8 @@ pub(crate) fn repo_install_landed_opts(
             );
         }
         let mut res = rootops::install_ex(&targets, needed, buildpkgonly, nodeps, &mut on_event);
-        // An installed package blocks the new one (`quickshell` vs
-        // `noctalia-qs`): list it like Portage does, ask once (Enter = No),
+        // An installed package blocks the new one (`noctalia` vs
+        // `noctalia-shell`): list it like Portage does, ask once (Enter = No),
         // then run the same transaction again with the installed side
         // approved for removal *inside* it: if the install fails, nothing
         // was removed. Retrying one package at a time cannot change a
@@ -2073,7 +2079,9 @@ fn upgrade_selected(cli: &Cli, targets: &[String]) -> anyhow::Result<()> {
     }
 
     // package.freeze: drop from selective -u targets (report once).
+    // The one-time UNFREEZE variable releases targets it names.
     {
+        crate::hold::report_unfrozen(official.iter().chain(aur.iter()).chain(abs.iter()));
         let (ok, held) = crate::hold::split_frozen(&official);
         crate::hold::report_frozen(&held);
         official = ok;
@@ -2454,12 +2462,20 @@ fn upgrade_ignores() -> Vec<String> {
         }
     }
     // package.freeze + EMERGE_FREEZE — never upgrade these (stricter than IgnorePkg).
+    // is_frozen already honours the one-time UNFREEZE; exact freeze names
+    // in the libalpm --ignore list are released the same way (the ignore
+    // list has no repo context, so only bare atoms can release here).
     for name in alpm_db::installed_names() {
         if hold::is_frozen(&name) {
             names.push(name);
         }
     }
-    names.extend(hold::freeze_list().exact_ignore_names());
+    names.extend(
+        hold::freeze_list()
+            .exact_ignore_names()
+            .into_iter()
+            .filter(|n| !hold::env_unfreeze_matches(n, None)),
+    );
 
     names.sort();
     names.dedup();
@@ -3703,7 +3719,7 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     if let Some(spec) = &cli.set_profile {
-        match crate::profile::set_profile(spec) {
+        match crate::init::set_profile(spec, cli.pretend) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 eprintln!("{} {}", ">>> Error:".t_red().bold(), e);

@@ -1,0 +1,5 @@
+# sway for openrc: display manager packages live here
+# (init-specific glue), the session set comes from layers/wm/sway.
+*greetd
+*greetd-openrc
+*greetd-regreet

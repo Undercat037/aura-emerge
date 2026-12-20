@@ -1,0 +1,3 @@
+# GPU combo leaf: drivers and masks come from the shared layer,
+# this leaf exists so the selection is one symlink. Without a
+# combo the session leaf itself runs the open-source drivers.

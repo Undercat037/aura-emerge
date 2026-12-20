@@ -1,0 +1,7 @@
+# Pure river: compositor + portals, no shell, no X.
+# Shared WM layer (init-neutral, no shell). A shell goes on
+# top via the leaf chain (layers/shell/...), the display
+# manager packages live in 1.0/<init>/desktop/wm/<name>.
+*river
+*xdg-desktop-portal-gtk
+*xdg-desktop-portal-wlr

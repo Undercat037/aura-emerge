@@ -1,0 +1,4 @@
+# Server flavor on top of the base profile (not a priority).
+*openssh
+*cronie
+*logrotate

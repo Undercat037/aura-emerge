@@ -1,0 +1,7 @@
+# Packages that make up this init stack. The profile switch
+# uninstalls the old stack's members and installs these when
+# INIT= changes. Bare names only.
+# add your channel's rc glue (e.g. runit-rc, runit-services) if present
+runit
+eudev
+dbus

@@ -1,0 +1,4 @@
+# cosmic for openrc: display manager packages live here
+# (init-specific glue), the session set comes from layers/de/cosmic.
+*sddm
+*sddm-openrc

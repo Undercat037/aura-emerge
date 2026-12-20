@@ -1,0 +1,10 @@
+# COSMIC (systemd-agnostic session), minimal: session, comp, greeter, panel/files/terminal.
+# Shared DE layer (init-neutral). The display manager
+# packages live in 1.0/<init>/desktop/de/cosmic.
+*cosmic-session
+*cosmic-comp
+*cosmic-greeter
+*cosmic-panel
+*cosmic-applets
+*cosmic-files
+*cosmic-terminal

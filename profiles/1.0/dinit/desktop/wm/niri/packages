@@ -1,0 +1,5 @@
+# niri for dinit: display manager packages live here
+# (init-specific glue), the session set comes from layers/wm/niri.
+*greetd
+*greetd-dinit
+*greetd-regreet

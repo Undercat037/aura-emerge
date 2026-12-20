@@ -1,0 +1,4 @@
+# gnome for systemd: display manager packages live here
+# (init-specific glue), the session set comes from layers/de/gnome.
+*gdm
+*gdm-systemd

@@ -104,7 +104,7 @@ static ENV_UNMASK: OnceLock<Vec<(Option<String>, String)>> = OnceLock::new();
 
 /// Pure parser behind [`env_unmask_entries`]: whitespace-separated
 /// `package.unmask`-style atoms; unusable ones are reported and skipped.
-fn parse_env_unmask(raw: &str) -> Vec<(Option<String>, String)> {
+pub(crate) fn parse_env_unmask(raw: &str) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     for atom in raw.split_whitespace() {
         match split_repo_atom(atom) {
@@ -132,7 +132,7 @@ pub(crate) fn env_unmask_entries() -> &'static Vec<(Option<String>, String)> {
 /// Pure matcher behind [`env_unmask_matches`]: mirrors `MaskList::find`
 /// (a repo-prefixed entry only fires for that repo; a bare entry fires
 /// for any repo, and is also checked repo-less by the callers).
-fn unmask_hit(entries: &[(Option<String>, String)], name: &str, repo: Option<&str>) -> bool {
+pub(crate) fn unmask_hit(entries: &[(Option<String>, String)], name: &str, repo: Option<&str>) -> bool {
     let bare = name.split('/').next_back().unwrap_or(name);
     entries.iter().any(|(want_repo, pattern)| {
         let repo_ok = match (want_repo, repo) {

@@ -1,0 +1,12 @@
+# Canonical service map: canonical name = units under this init.
+# Used to migrate enabled services/sockets when switching profiles
+# to another init: AE disables the old units of a canonical service
+# and enables the ones listed here. Services enabled on the system
+# that are not in this map are reported for manual migration.
+dbus = dbus
+NetworkManager = NetworkManager
+sshd = sshd
+cronie = cronie
+cups = cupsd
+sddm = sddm
+bluetooth = bluetooth
