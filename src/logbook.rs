@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn stats_count_and_sum_a_realistic_log() {
         let log = "\
-2026-09-21 08:51:44  MERGE    aur    noctalia-5.1.0-1.1        (12s)
+2026-09-21 08:51:44  MERGE    aur    noctalia-shell-5.1.0-1.1  (12s)
 2026-09-21 08:52:10  MERGE    aur    libqalculate-5.12.0-1.1   (9s)
 2026-09-21 09:03:02  MERGE    extra  nano-8.0-1  vim-9.1-1     (1m5s)
 2026-09-21 09:10:05  UNMERGE  -      old-package-2.0-1

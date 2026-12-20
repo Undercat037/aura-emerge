@@ -1,0 +1,8 @@
+# User zone: edit anything here, `emerge --set-profile 1.0/custom/base`
+# (or eselect) picks it up. Package updates never overwrite your edits
+# (the seed files are pacman `backup=` entries) and files you add yourself
+# (e.g. a cp of another profile dir) are not owned by any package.
+#
+# Chain any profile tree dir as a parent, e.g.:
+#   ../../systemd/base
+#   ../../openrc/desktop/wm/niri/noctalia/amd-nvidia-open

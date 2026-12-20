@@ -17,6 +17,7 @@ pub(crate) mod serve;
 pub(crate) mod signals;
 pub(crate) mod sha256;
 pub(crate) mod stage;
+pub(crate) mod svcctl;
 pub(crate) mod validate;
 
 use std::fs::File;

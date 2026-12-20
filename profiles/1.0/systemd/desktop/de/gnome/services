@@ -1,0 +1,2 @@
+# The display manager of this session leaf.
+display-manager = gdm.service

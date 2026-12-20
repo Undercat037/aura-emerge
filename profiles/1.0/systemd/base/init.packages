@@ -1,0 +1,7 @@
+# Packages that make up this init stack. The profile switch
+# uninstalls the old stack's members and installs these when
+# INIT= changes. Bare names only.
+systemd
+systemd-libs
+systemd-sysvcompat
+dbus

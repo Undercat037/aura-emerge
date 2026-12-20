@@ -276,6 +276,15 @@ pub(crate) fn set_reason(explicit: bool, names: &[String]) -> Result<(), String>
     with_helper(|c| c.set_reason(explicit, names)).map_err(|e| e.to_string())
 }
 
+/// Enable / disable init services and sockets through the helper
+/// (profile-switch migration). `kind` is one of `validate::INIT_KINDS`.
+pub(crate) fn service_ctl(enable: bool, kind: &str, units: &[String]) -> Result<(), String> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    with_helper(|c| c.svc_ctl(enable, kind, units)).map_err(|e| e.to_string())
+}
+
 /// Copy root-owned CacheDir archives into `dest` as the calling user.
 pub(crate) fn copy_out(dest: &std::path::Path, files: &[std::path::PathBuf]) -> Result<(), String> {
     if files.is_empty() {

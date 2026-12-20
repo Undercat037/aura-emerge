@@ -7,6 +7,9 @@
 //!   unmerge). `--deselect` may still drop the name from world.
 //! * **freeze** — must not be upgraded (`-u` / sysupgrade; also
 //!   `EMERGE_FREEZE` in make.conf). Stricter than `IgnorePkg`.
+//!
+//! A one-time `UNFREEZE` variable (same atoms as one-time `UNMASK`)
+//! lifts the freeze for a single run: `UNFREEZE='linux' emerge -u linux`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -337,10 +340,6 @@ pub(crate) fn freeze_list() -> &'static HoldList {
     FREEZE.get_or_init(load_freeze)
 }
 
-pub(crate) fn find_freeze(name: &str, repo: Option<&str>) -> Option<&'static HoldEntry> {
-    freeze_list().find(name, repo)
-}
-
 pub(crate) fn is_frozen(name: &str) -> bool {
     // Repo prefixes in the atom participate (see is_protected).
     let (bare, repo) = crate::mask::atom_repo(name);
@@ -362,6 +361,71 @@ pub(crate) fn split_frozen(pkgs: &[String]) -> (Vec<String>, Vec<(String, &'stat
 
 pub(crate) fn report_frozen(held: &[(String, &HoldEntry)]) {
     report_held(held, "frozen (not upgraded)");
+}
+
+// ── one-time UNFREEZE ────────────────────────────────────────────────────────
+
+static ENV_UNFREEZE: OnceLock<Vec<(Option<String>, String)>> = OnceLock::new();
+
+/// The one-time `UNFREEZE` variable, parsed like one-time `UNMASK`
+/// (whitespace-separated atoms, optional repo prefix, `*` glob, no
+/// version operators). Nothing is written to disk; it only widens this
+/// run's freeze decisions.
+pub(crate) fn env_unfreeze_entries() -> &'static Vec<(Option<String>, String)> {
+    ENV_UNFREEZE.get_or_init(|| match std::env::var("UNFREEZE") {
+        Ok(raw) => crate::mask::parse_env_unmask(&raw),
+        Err(_) => Vec::new(),
+    })
+}
+
+/// Pure core behind [`find_freeze`]: the freeze for this package is
+/// lifted when it is actually frozen **and** the one-time `UNFREEZE`
+/// atoms match it (a repo-pinned atom fires for its repo, a bare atom
+/// for any repo — same rules as `package.unmask`).
+fn freeze_lifted_by(
+    entries: &[(Option<String>, String)],
+    freeze: &HoldList,
+    name: &str,
+    repo: Option<&str>,
+) -> bool {
+    let bare = name.split('/').next_back().unwrap_or(name);
+    freeze.find(bare, repo).is_some() && crate::mask::unmask_hit(entries, bare, repo)
+}
+
+/// True if the one-time `UNFREEZE` variable matches this package.
+pub(crate) fn env_unfreeze_matches(name: &str, repo: Option<&str>) -> bool {
+    crate::mask::unmask_hit(env_unfreeze_entries(), name, repo)
+}
+
+pub(crate) fn find_freeze(name: &str, repo: Option<&str>) -> Option<&'static HoldEntry> {
+    if freeze_lifted_by(env_unfreeze_entries(), freeze_list(), name, repo) {
+        return None;
+    }
+    freeze_list().find(name, repo)
+}
+
+/// Names of `pkgs` whose freeze is lifted by the one-time `UNFREEZE`
+/// (they are frozen and match an atom); printed once, if any.
+pub(crate) fn report_unfrozen<'a, I>(pkgs: I)
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let lifted: Vec<String> = pkgs
+        .into_iter()
+        .filter(|p| {
+            let (bare, repo) = crate::mask::atom_repo(p);
+            freeze_lifted_by(env_unfreeze_entries(), freeze_list(), &bare, repo.as_deref())
+        })
+        .cloned()
+        .collect();
+    if lifted.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{} one-time UNFREEZE lifts the freeze for: {}",
+        ">>>".t_cyan().bold(),
+        lifted.join(", ")
+    );
 }
 
 #[cfg(test)]
@@ -417,5 +481,44 @@ mod tests {
         };
         let names = list.exact_ignore_names();
         assert_eq!(names, vec!["foo".to_string()]);
+    }
+
+    #[test]
+    fn unfreeze_lifts_only_matching_frozen_entries() {
+        let freeze = HoldList {
+            entries: vec![
+                HoldEntry {
+                    pattern: "linux".into(),
+                    repo: None,
+                    reason: None,
+                    source: "t".into(),
+                    line: 1,
+                },
+                HoldEntry {
+                    pattern: "*-git".into(),
+                    repo: Some("aur".into()),
+                    reason: None,
+                    source: "t".into(),
+                    line: 2,
+                },
+            ],
+        };
+        let lift = |atoms: &str, name: &str, repo: Option<&str>| {
+            freeze_lifted_by(&crate::mask::parse_env_unmask(atoms), &freeze, name, repo)
+        };
+        // Frozen by a bare entry; a bare atom lifts it for every repo.
+        assert!(lift("linux", "linux", None));
+        assert!(lift("linux", "linux", Some("extra")));
+        // A repo-pinned atom lifts only its repo (and needs a known one).
+        assert!(lift("extra/linux", "linux", Some("extra")));
+        assert!(!lift("extra/linux", "linux", None));
+        assert!(!lift("aur/linux", "linux", Some("extra")));
+        // Glob atoms work like in one-time UNMASK.
+        assert!(lift("aur/foo-git", "foo-git", Some("aur")));
+        assert!(!lift("aur/foo-git", "foo-git", None));
+        // Not frozen -> nothing to lift, even if the atom matches.
+        assert!(!lift("linux other", "other", None));
+        // An unrelated atom does not lift a frozen package.
+        assert!(!lift("other", "linux", None));
     }
 }

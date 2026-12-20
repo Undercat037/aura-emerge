@@ -1,0 +1,5 @@
+# Intel CPU + AMD GPU (hybrid).
+# Shared GPU layer: video drivers + VIDEO_CARDS. Rival driver
+# variants are masked below; unmask in /etc/portage/package.unmask
+# (or copy this layer into custom/) if you need one.
+VIDEO_CARDS=intel amdgpu radeonsi

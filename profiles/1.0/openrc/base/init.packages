@@ -1,0 +1,8 @@
+# Packages that make up this init stack. The profile switch
+# uninstalls the old stack's members and installs these when
+# INIT= changes. Bare names only.
+# openrc-desktop / openrc-contrib go on top if your channel ships them
+openrc
+sysvinit
+eudev
+dbus

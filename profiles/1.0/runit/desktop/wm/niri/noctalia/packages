@@ -1,0 +1,5 @@
+# niri + noctalia for runit: display manager packages live here
+# (init-specific glue), the session set comes from layers/wm/niri + layers/shell/noctalia.
+*greetd
+*greetd-runit
+*greetd-regreet

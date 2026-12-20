@@ -1,0 +1,9 @@
+# Rival NVIDIA driver variants: this profile ships the open kernel
+# modules (nvidia-open). Proprietary/legacy/beta stacks conflict with
+# them; unmask only if you really want one instead.
+nvidia
+nvidia-dkms
+nvidia-580xx*
+nvidia-390xx*
+nvidia-utils-beta
+nvidia-settings-beta

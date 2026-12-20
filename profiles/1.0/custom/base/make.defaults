@@ -1,0 +1,4 @@
+# Custom make.defaults. INIT= is optional: a profile without INIT=
+# switches with a plain symlink swap (no init migration plan).
+# INIT=openrc
+# ARCH=amd64

@@ -1,0 +1,4 @@
+# river for systemd: display manager packages live here
+# (init-specific glue), the session set comes from layers/wm/river.
+*greetd
+*greetd-regreet

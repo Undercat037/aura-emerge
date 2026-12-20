@@ -45,8 +45,20 @@ pub(crate) struct Profile {
     pub(crate) packages: Vec<String>,
     /// Flattened profile `package.mask` entries (after `-atom` / `!atom` removals).
     pub(crate) masks: Vec<(String, Option<String>)>, // (pattern, repo)
-    /// Key vars from make.defaults (ARCH, …).
+    /// Key vars from make.defaults (ARCH, INIT, …).
     pub(crate) defaults: Vec<(String, String)>,
+    /// Init system from make.defaults `INIT=` (profile-switch migration).
+    pub(crate) init: Option<crate::init::InitKind>,
+    /// Bare names from `init.packages` (the init stack this profile runs).
+    pub(crate) init_packages: Vec<String>,
+    /// Canonical service/sockets map from `services` files (leaf overrides parents).
+    pub(crate) services: Vec<crate::init::ServiceEntry>,
+    /// Repo names expected by this profile (union over the chain, from
+    /// `repos` files). Checked by the --set-profile plan.
+    pub(crate) repos: Vec<String>,
+    /// Repo provision packages (keyrings, mirrorlists) from `provision:`
+    /// lines in `repos` files, union over the chain.
+    pub(crate) provision_pkgs: Vec<String>,
 }
 
 static PROFILE: OnceLock<Option<Profile>> = OnceLock::new();
@@ -88,7 +100,14 @@ fn load() -> Option<Profile> {
         return None;
     }
 
-    let chain = match expand_parents(&target) {
+    load_dir(&target)
+}
+
+/// Load the profile chain rooted at `leaf` (no cache): same data as
+/// `current()`, but for a profile that is not active yet - used by the
+/// init-aware profile switch to preview the target profile.
+pub(crate) fn load_dir(leaf: &Path) -> Option<Profile> {
+    let chain = match expand_parents(leaf) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -96,7 +115,7 @@ fn load() -> Option<Profile> {
                 ">>> Warning:".t_yellow().bold(),
                 e
             );
-            vec![target]
+            vec![leaf.to_path_buf()]
         }
     };
 
@@ -104,6 +123,10 @@ fn load() -> Option<Profile> {
     let mut packages = Vec::new();
     let mut masks = Vec::new();
     let mut defaults = Vec::new();
+    let mut init_packages = Vec::new();
+    let mut services = Vec::new();
+    let mut repos = Vec::new();
+    let mut provision_pkgs = Vec::new();
     let mut seen_sys = HashSet::new();
     let mut seen_pkg = HashSet::new();
 
@@ -117,7 +140,15 @@ fn load() -> Option<Profile> {
         );
         load_mask(dir, &mut masks);
         load_defaults(dir, &mut defaults);
+        load_init_packages(dir, &mut init_packages);
+        merge_services(dir, &mut services);
+        load_repos(dir, &mut repos, &mut provision_pkgs);
     }
+
+    let init = defaults
+        .iter()
+        .find(|(k, _)| k == "INIT")
+        .and_then(|(_, v)| crate::init::InitKind::from_str(v));
 
     Some(Profile {
         chain,
@@ -125,7 +156,72 @@ fn load() -> Option<Profile> {
         packages,
         masks,
         defaults,
+        init,
+        init_packages,
+        services,
+        repos,
+        provision_pkgs,
     })
+}
+
+/// `repos` file: repo names this profile expects, plus `provision:`
+/// lines listing the repo-support packages (keyrings, mirrorlists).
+/// Union over the parent chain, order-preserving dedupe.
+fn load_repos(dir: &Path, repos: &mut Vec<String>, provision: &mut Vec<String>) {
+    let path = dir.join("repos");
+    let Ok(text) = crate::read_to_string_nofollow(&path) else {
+        return;
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("provision:").or_else(|| t.strip_prefix("provision ")) {
+            for p in rest.split_whitespace() {
+                if !provision.iter().any(|x| x == p) {
+                    provision.push(p.to_string());
+                }
+            }
+            continue;
+        }
+        let name = t.split_whitespace().next().unwrap_or(t);
+        if !repos.iter().any(|x| x == name) {
+            repos.push(name.to_string());
+        }
+    }
+}
+
+/// `init.packages`: bare names of the init stack this profile dir runs.
+/// Same line rules as `packages` (comments, dedupe), plain names only;
+/// a `cat/name` entry is kept by its bare name.
+fn load_init_packages(dir: &Path, out: &mut Vec<String>) {
+    let path = dir.join(crate::init::INIT_PACKAGES_FILE);
+    let Ok(text) = crate::read_to_string_nofollow(&path) else {
+        return;
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let bare = t.split('/').next_back().unwrap_or(t);
+        if !out.iter().any(|n| n == bare) {
+            out.push(bare.to_string());
+        }
+    }
+}
+
+/// `services` lines of one profile dir merged into `out`; a leaf entry
+/// for the same canonical name replaces the parent's units.
+fn merge_services(dir: &Path, out: &mut Vec<crate::init::ServiceEntry>) {
+    for e in crate::init::load_services(dir) {
+        if let Some(slot) = out.iter_mut().find(|s| s.canonical == e.canonical) {
+            slot.units = e.units;
+        } else {
+            out.push(e);
+        }
+    }
 }
 
 fn canonicalize_nofollow(p: &Path) -> Option<PathBuf> {
@@ -396,29 +492,49 @@ fn has_profile_files(dir: &Path) -> bool {
 pub(crate) fn list_profiles() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for root in PROFILE_ROOTS {
-        let root_p = Path::new(root);
-        if !root_p.is_dir() {
-            continue;
-        }
-        let mut q = VecDeque::from([root_p.to_path_buf()]);
-        while let Some(dir) = q.pop_front() {
-            let kids = subdirs(&dir);
-            if kids.is_empty() {
-                if has_profile_files(&dir)
-                    && let Ok(rel) = dir.strip_prefix(root_p)
-                {
-                    let s = rel.display().to_string();
-                    if !s.is_empty() {
-                        out.push((root.to_string(), s));
-                    }
-                }
-            } else {
-                q.extend(kids);
-            }
-        }
+        out.extend(list_profiles_in(root));
     }
     out.sort();
     out.dedup();
+    out
+}
+
+/// Profiles under one root: (root, relative path). Every dir with
+/// profile files is listed - even when specialized subdirs hang below it
+/// (Gentoo semantics: `desktop/` is selectable AND `desktop/wm/` exists
+/// below). `layers/` holds shared DE/GPU components, not selectable
+/// configurations: excluded from the listing at any depth (still usable
+/// as a parent, and by explicit path).
+fn list_profiles_in(root: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let root_p = Path::new(root);
+    if !root_p.is_dir() {
+        return out;
+    }
+    let mut q = VecDeque::from([root_p.to_path_buf()]);
+    while let Some(dir) = q.pop_front() {
+        let mut kids: Vec<PathBuf> = subdirs(&dir)
+            .into_iter()
+            .filter(|k| {
+                // `layers/` holds shared DE/GPU components, not selectable
+                // configurations: excluded from the listing at any depth
+                // (still usable as a parent, and by explicit path).
+                !k.file_name().map(|n| n == "layers").unwrap_or(false)
+            })
+            .collect();
+        // Gentoo semantics: profile files make a dir selectable even with
+        // subdirs (a session flavor leaf and its GPU combos below it).
+        if has_profile_files(&dir)
+            && let Ok(rel) = dir.strip_prefix(root_p)
+        {
+            let s = rel.display().to_string();
+            if !s.is_empty() {
+                out.push((root.to_string(), s));
+            }
+        }
+        kids.sort();
+        q.extend(kids);
+    }
     out
 }
 
@@ -463,13 +579,42 @@ pub(crate) fn print_list() {
     }
 }
 
-/// Set `/etc/portage/make.profile`  profile by 1-based index or relative/absolute path.
-pub(crate) fn set_profile(spec: &str) -> Result<(), String> {
-    let target = resolve_set_spec(spec)?;
+/// Resolve a `--set-profile` spec without switching (the init-aware
+/// switch resolves first to preview the target profile).
+pub(crate) fn resolve_set_spec(spec: &str) -> Result<PathBuf, String> {
+    let spec = spec.trim();
+    if let Ok(n) = spec.parse::<usize>() {
+        let rows = list_profiles_numbered();
+        return rows
+            .into_iter()
+            .find(|(i, _, _, _)| *i == n)
+            .map(|(_, root, rel, _)| PathBuf::from(root).join(rel))
+            .ok_or_else(|| format!("no profile number {} (try --list-profiles)", n));
+    }
+    let p = PathBuf::from(spec);
+    if p.is_dir() {
+        return Ok(std::fs::canonicalize(&p).unwrap_or(p));
+    }
+    // relative to a known root
+    for root in PROFILE_ROOTS {
+        let cand = Path::new(root).join(spec);
+        if cand.is_dir() {
+            return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    Err(format!(
+        "unknown profile '{}' (path or index from --list-profiles)",
+        spec
+    ))
+}
+
+/// Repoint `make.profile` at an already-resolved leaf profile.
+/// Validation and the symlink swap; no init migration.
+pub(crate) fn apply_leaf(target: &Path) -> Result<(), String> {
     if !target.is_dir() {
         return Err(format!("not a profile directory: {}", target.display()));
     }
-    if !is_listed_leaf(&target) {
+    if !is_listed_leaf(target) {
         return Err(format!(
             "not a leaf profile of the tree: {} (try --list-profiles)",
             target.display()
@@ -478,7 +623,7 @@ pub(crate) fn set_profile(spec: &str) -> Result<(), String> {
     // Prefer relative link from /etc/portage when possible (Portage style).
     let link_path = Path::new(MAKE_PROFILE);
     let parent = link_path.parent().unwrap_or(Path::new("/etc/portage"));
-    let link_val = pathdiff_relative(parent, &target).unwrap_or_else(|| target.clone());
+    let link_val = pathdiff_relative(parent, target).unwrap_or_else(|| target.to_path_buf());
 
     // Drop the old symlink, or a leftover user dir (remove_dir_all never
     // follows symlinks inside it).
@@ -511,33 +656,6 @@ pub(crate) fn set_profile(spec: &str) -> Result<(), String> {
         target.display()
     );
     Ok(())
-}
-
-fn resolve_set_spec(spec: &str) -> Result<PathBuf, String> {
-    let spec = spec.trim();
-    if let Ok(n) = spec.parse::<usize>() {
-        let rows = list_profiles_numbered();
-        return rows
-            .into_iter()
-            .find(|(i, _, _, _)| *i == n)
-            .map(|(_, root, rel, _)| PathBuf::from(root).join(rel))
-            .ok_or_else(|| format!("no profile number {} (try --list-profiles)", n));
-    }
-    let p = PathBuf::from(spec);
-    if p.is_dir() {
-        return Ok(std::fs::canonicalize(&p).unwrap_or(p));
-    }
-    // relative to a known root
-    for root in PROFILE_ROOTS {
-        let cand = Path::new(root).join(spec);
-        if cand.is_dir() {
-            return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
-        }
-    }
-    Err(format!(
-        "unknown profile '{}' (path or index from --list-profiles)",
-        spec
-    ))
 }
 
 /// Relative path from `from_dir` to `to` (for compact symlinks).
@@ -600,9 +718,15 @@ pub(crate) fn print_info() {
                 println!("  package.mask: {} entr(y/ies)", p.masks.len());
             }
             for (k, v) in &p.defaults {
-                if matches!(k.as_str(), "ARCH" | "ELIBC" | "KERNEL" | "USERLAND") {
+                if matches!(k.as_str(), "ARCH" | "ELIBC" | "KERNEL" | "USERLAND" | "INIT") {
                     println!("  {}={}", k, v);
                 }
+            }
+            if !p.repos.is_empty() {
+                println!("  repos: {}", p.repos.join(" "));
+            }
+            if !p.provision_pkgs.is_empty() {
+                println!("  repo provision: {}", p.provision_pkgs.join(" "));
             }
         }
     }
@@ -611,6 +735,7 @@ pub(crate) fn print_info() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::init::InitKind;
     use std::fs;
     use std::io::Write;
 
@@ -817,11 +942,176 @@ mod tests {
             packages,
             masks: Vec::new(),
             defaults,
+            init: None,
+            init_packages: Vec::new(),
+            services: Vec::new(),
+            repos: Vec::new(),
+            provision_pkgs: Vec::new(),
         };
         assert!(prof.packages.contains(&"a".into()));
         assert!(prof.packages.contains(&"b".into()));
         assert_eq!(prof.defaults[0].0, "ARCH");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repos_file_parses_repos_and_provision() {
+        let dir = std::env::temp_dir().join(format!("ae-prof-repos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write(
+            &dir.join("repos"),
+            "# repos\nsystem\nworld\n\nprovision: artix-keyring artix-mirrorlist\n\nsystem\nprovision artix-keyring\n",
+        );
+        let mut repos = Vec::new();
+        let mut prov = Vec::new();
+        load_repos(&dir, &mut repos, &mut prov);
+        assert_eq!(repos, vec!["system".to_string(), "world".to_string()]);
+        assert_eq!(
+            prov,
+            vec!["artix-keyring".to_string(), "artix-mirrorlist".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repos_union_over_parent_chain() {
+        let base = std::env::temp_dir().join(format!("ae-prof-repos2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        write(&base.join("parent/repos"), "system\nworld\nprovision: keyring\n");
+        write(&base.join("leaf/parent"), "../parent\n");
+        write(&base.join("leaf/repos"), "galaxy\nprovision: mirrorlist\n");
+        let p = load_dir(&base.join("leaf")).expect("profile");
+        assert_eq!(
+            p.repos,
+            vec!["system".to_string(), "world".to_string(), "galaxy".to_string()]
+        );
+        assert_eq!(
+            p.provision_pkgs,
+            vec!["keyring".to_string(), "mirrorlist".to_string()]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_dir_with_subdirs_still_selectable() {
+        // Gentoo semantics: a dir with profile files is selectable even
+        // when specialized subdirs hang below it (session leaf and its
+        // gpu combos below).
+        let root = std::env::temp_dir().join(format!("ae-prof-flavor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write(&root.join("1.0/dinit/desktop/wm/hyprland/packages"), "*greetd\n");
+        write(&root.join("1.0/dinit/desktop/wm/hyprland/parent"), "../..\n");
+        write(&root.join("1.0/dinit/desktop/wm/hyprland/noctalia/parent"), "..\n");
+        write(&root.join("1.0/dinit/desktop/wm/hyprland/amd-amd/parent"), "..\n");
+        // an intermediate dir without profile files stays unlisted
+        write(&root.join("1.0/dinit/desktop/amd-amd/parent"), "..\n");
+        let rels: Vec<String> = list_profiles_in(&root.to_string_lossy())
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        assert!(
+            rels.contains(&"1.0/dinit/desktop/wm/hyprland".to_string()),
+            "session leaf listed despite subdirs"
+        );
+        assert!(
+            rels.contains(&"1.0/dinit/desktop/wm/hyprland/noctalia".to_string()),
+            "shell add-on leaf listed"
+        );
+        assert!(
+            rels.contains(&"1.0/dinit/desktop/wm/hyprland/amd-amd".to_string()),
+            "gpu combo listed"
+        );
+        assert!(
+            !rels.iter().any(|r| r == "1.0/dinit/desktop/wm"),
+            "bare namespace dir not listed"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_profiles_excludes_layers_dir() {
+        let root = std::env::temp_dir().join(format!("ae-prof-layers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Same shape as the real tree root (/var/db/portage/profiles).
+        write(&root.join("1.0/systemd/base/packages"), "*bash\n");
+        write(&root.join("1.0/layers/de/kde/packages"), "*plasma-desktop\n");
+        // nested layers-like dirs are excluded too
+        write(&root.join("1.0/systemd/layers/wm/hyprland/packages"), "*hyprland\n");
+        write(&root.join("1.0/custom/base/parent"), "../../systemd/base\n");
+        let rels: Vec<String> = list_profiles_in(&root.to_string_lossy())
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        assert!(rels.contains(&"1.0/systemd/base".to_string()));
+        assert!(rels.contains(&"1.0/custom/base".to_string()));
+        assert!(!rels.iter().any(|r| r.contains("layers")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_profile_tree_leaves_load() {
+        // The shipped 1.0 tree (cargo runs from the crate root; absent
+        // tree = nothing to check, other tests cover the parsing).
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles/1.0");
+        if !root.is_dir() {
+            return;
+        }
+        let rels: Vec<String> = list_profiles_in(&root.to_string_lossy())
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        assert!(!rels.is_empty(), "bundled tree yields no leaves");
+        let inits = ["systemd", "openrc", "runit", "s6", "dinit"];
+        for rel in &rels {
+            let leaf = root.join(rel);
+            let p = load_dir(&leaf).unwrap_or_else(|| panic!("load {}", leaf.display()));
+            let top = rel.split('/').next().unwrap_or("");
+            if inits.contains(&top) {
+                let want = InitKind::from_str(top).unwrap();
+                assert_eq!(p.init, Some(want), "INIT= of {}", rel);
+                assert!(!p.repos.is_empty(), "repos of {}", rel);
+                assert!(
+                    p.provision_pkgs.contains(&"artix-keyring".to_string()),
+                    "provision of {}",
+                    rel
+                );
+                if rel.matches('/').count() >= 3 {
+                    // session leaf or deeper: parent chain reaches the
+                    // flavor dirs and layers, and a display-manager
+                    // service is mapped.
+                    assert!(p.chain.len() >= 4, "chain of {}", rel);
+                    assert!(
+                        p.services.iter().any(|e| e.canonical == "display-manager"),
+                        "display-manager of {}",
+                        rel
+                    );
+                    let last = rel.rsplit('/').next().unwrap_or("");
+                    if matches!(
+                        last,
+                        "amd-amd" | "amd-nvidia-open" | "intel-amd" | "intel-nvidia"
+                    ) {
+                        // gpu leaf: VIDEO_CARDS inherited
+                        assert!(
+                            p.defaults.iter().any(|(k, _)| k == "VIDEO_CARDS"),
+                            "VIDEO_CARDS of {}",
+                            rel
+                        );
+                        if rel.contains("nvidia") {
+                            assert!(
+                                p.masks.iter().any(|(pat, _)| pat == "nvidia-dkms"),
+                                "nvidia rival mask of {}",
+                                rel
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // custom/ has no INIT= by design (plain swap semantics).
+        let custom = root.join("custom/base");
+        let p = load_dir(&custom).expect("custom profile");
+        assert_eq!(p.init, None);
     }
 
     #[test]

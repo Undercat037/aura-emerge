@@ -365,6 +365,22 @@ impl Client {
         };
         self.request(&req, &mut |_| {})
     }
+
+    /// Enable / disable init services and sockets (profile-switch
+    /// migration). `kind` is one of `validate::INIT_KINDS`.
+    pub(crate) fn svc_ctl(
+        &mut self,
+        enable: bool,
+        kind: &str,
+        units: &[String],
+    ) -> Result<(), ClientError> {
+        let req = Request::SvcCtl {
+            enable,
+            kind: kind.to_string(),
+            units: units.to_vec(),
+        };
+        self.request(&req, &mut |_| {})
+    }
 }
 
 impl Drop for Client {

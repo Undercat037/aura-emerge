@@ -1,0 +1,24 @@
+# @system of this profile: everything AE pulls with `emerge @system`
+# and keeps protected from --depclean / -C.
+*filesystem
+*bash
+*coreutils
+*glibc
+*grep
+*gzip
+*pacman
+*sed
+*tar
+*util-linux
+*xz
+*gawk
+*diffutils
+*findutils
+*procps-ng
+*sudo
+
+# init stack
+*systemd
+*systemd-libs
+*systemd-sysvcompat
+*dbus

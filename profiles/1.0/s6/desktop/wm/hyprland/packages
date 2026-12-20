@@ -1,0 +1,4 @@
+# hyprland for s6: display manager packages live here
+# (init-specific glue), the session set comes from layers/wm/hyprland.
+*sddm
+*sddm-s6

@@ -1,0 +1,8 @@
+# Packages that make up this init stack. The profile switch
+# uninstalls the old stack's members and installs these when
+# INIT= changes. Bare names only.
+# add your channel's rc glue (e.g. dinit-rc from the dinit group) if present
+dinit
+dinit-rc
+eudev
+dbus

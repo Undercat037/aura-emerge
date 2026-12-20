@@ -1,0 +1,4 @@
+# Intel CPU + AMD GPU (hybrid).
+*mesa
+*vulkan-radeon
+*intel-media-driver

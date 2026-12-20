@@ -1,0 +1,8 @@
+# GNOME, minimal: shell + session, settings, nautilus, terminal. No extras/tour.
+# Shared DE layer (init-neutral). The display manager
+# packages live in 1.0/<init>/desktop/de/gnome.
+*gnome-shell
+*gnome-session
+*gnome-control-center
+*nautilus
+*gnome-terminal

@@ -1,0 +1,4 @@
+# sway for systemd: display manager packages live here
+# (init-specific glue), the session set comes from layers/wm/sway.
+*greetd
+*greetd-regreet

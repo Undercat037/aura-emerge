@@ -3291,7 +3291,9 @@ pub(crate) fn aur_upgrade_plan(devel: bool) -> Vec<(String, String, String)> {
     }
 
     // --exclude, mask, and package.freeze hold a package at its installed
-    // version (same role as `--ignore` for the official half).
+    // version (same role as `--ignore` for the official half). The
+    // one-time UNFREEZE variable releases the packages it names.
+    crate::hold::report_unfrozen(to_upgrade.iter().map(|(n, _, _)| n));
     let mut held: Vec<String> = Vec::new();
     to_upgrade.retain(|(name, _, _)| {
         if crate::runtime::is_excluded(name) {

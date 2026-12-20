@@ -257,7 +257,7 @@ aur/some-git                   # allowed, even though *-git is masked above
 
 **`package.protect`** lists packages that must not be removed (syntax as in `package.mask`). It applies to `-C`, `-c`, `--prune` and removals caused by conflicts. `--deselect` can still drop the name from world, but the package stays installed and depclean will not touch it. `@system` packages from the profile are protected the same way.
 
-**`package.freeze`** (and the optional `EMERGE_FREEZE` in `make.conf`) keeps packages at the installed version during `-u`, including AUR/ABS rebuilds. Stricter than pacman's `IgnorePkg`: it also applies to a selective `emerge -u pkg`.
+**`package.freeze`** (and the optional `EMERGE_FREEZE` in `make.conf`) keeps packages at the installed version during `-u`, including AUR/ABS rebuilds. Stricter than pacman's `IgnorePkg`: it also applies to a selective `emerge -u pkg`. For a one-time upgrade there is the `UNFREEZE` variable: `UNFREEZE='linux' emerge -u linux` lifts the freeze for that run only — the same idea as `UNMASK` for `package.mask`.
 
 ### Profiles
 

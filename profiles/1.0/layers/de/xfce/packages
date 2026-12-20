@@ -1,0 +1,9 @@
+# Xfce, minimal: session, panel, wm, thunar, appfinder, settings.
+# Shared DE layer (init-neutral). The display manager
+# packages live in 1.0/<init>/desktop/de/xfce.
+*xfce4-session
+*xfce4-panel
+*xfwm4
+*thunar
+*xfce4-appfinder
+*xfce4-settings
