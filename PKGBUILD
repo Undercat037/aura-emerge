@@ -10,21 +10,17 @@ url="https://undercat037.github.io/aura-emerge/"
 license=('GPL-3.0-only')
 depends=('git' 'sudo' 'bubblewrap' 'pacman' 'gnupg' 'libalpm.so')
 optdepends=('devtools: for --abs support (pkgctl repo clone)'
-            'ae-eselect: full eselect (profile, repository, world, cache, db) instead of the profile-only shim')
+  'ae-eselect: full eselect multitool (profile, repository, world, cache, db) instead of the profile-only shim')
 makedepends=('rust' 'cargo')
 options=('!lto')
 conflicts=('portage' 'portage-git' 'eselect-git' 'aura-emerge')
 provides=('emerge' 'portageq' 'eselect' 'aura-emerge')
 install=aura-emerge.install
 backup=('etc/portage/world' 'etc/portage/ae-repos.conf' 'etc/portage/repos.conf/99example.conf'
-        # custom/ is the user zone: seed files are backup= entries, so a
-        # package upgrade never overwrites user edits (new version lands
-        # as .pacnew). Files the user adds (e.g. cp of another profile)
-        # are not owned by the package at all and stay untouched.
-        'var/db/portage/profiles/1.0/custom/base/parent'
-        'var/db/portage/profiles/1.0/custom/base/packages'
-        'var/db/portage/profiles/1.0/custom/base/make.defaults'
-        'var/db/portage/profiles/1.0/custom/base/services')
+  'var/db/portage/profiles/1.0/custom/base/parent'
+  'var/db/portage/profiles/1.0/custom/base/packages'
+  'var/db/portage/profiles/1.0/custom/base/make.defaults'
+  'var/db/portage/profiles/1.0/custom/base/services')
 source=()
 sha256sums=()
 
