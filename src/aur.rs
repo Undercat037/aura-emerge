@@ -43,7 +43,7 @@ fn update_existing_clone(target: &Path) -> bool {
         return false;
     }
     // Fetch the tip of the default remote branch (AUR is single-branch).
-    let fetch_ok = Command::new(GIT_BIN)
+    let fetch_ok = Command::new(GIT_BIN).env("GIT_TERMINAL_PROMPT", "0")
         .args(["fetch", "--depth=1", "--quiet", "origin"])
         .current_dir(target)
         .stdout(Stdio::null())
@@ -55,7 +55,7 @@ fn update_existing_clone(target: &Path) -> bool {
         return false;
     }
     // Prefer FETCH_HEAD (what we just fetched); fall back to origin/HEAD.
-    let reset = Command::new(GIT_BIN)
+    let reset = Command::new(GIT_BIN).env("GIT_TERMINAL_PROMPT", "0")
         .args(["reset", "--hard", "--quiet", "FETCH_HEAD"])
         .current_dir(target)
         .stdout(Stdio::null())
@@ -64,7 +64,7 @@ fn update_existing_clone(target: &Path) -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
     if !reset {
-        let _ = Command::new(GIT_BIN)
+        let _ = Command::new(GIT_BIN).env("GIT_TERMINAL_PROMPT", "0")
             .args(["reset", "--hard", "--quiet", "origin/HEAD"])
             .current_dir(target)
             .stdout(Stdio::null())
@@ -72,7 +72,7 @@ fn update_existing_clone(target: &Path) -> bool {
             .status();
     }
     // Drop leftover untracked build artifacts from a previous run.
-    let _ = Command::new(GIT_BIN)
+    let _ = Command::new(GIT_BIN).env("GIT_TERMINAL_PROMPT", "0")
         .args(["clean", "-fdx", "--quiet"])
         .current_dir(target)
         .stdout(Stdio::null())
@@ -115,7 +115,7 @@ pub(crate) fn clone_repo(pkgbase: &str, dest_root: &Path) -> Option<PathBuf> {
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    let output = Command::new(GIT_BIN)
+    let output = Command::new(GIT_BIN).env("GIT_TERMINAL_PROMPT", "0")
         .args(["clone", "--depth=1", "--quiet", &url])
         .arg(&target)
         .stdout(Stdio::null())
@@ -367,7 +367,7 @@ fn parse_pkg_results(json: &str) -> Vec<AurPkgInfo> {
 
 /// Slices out the contents between the `[` and matching `]` of the
 /// top-level `"results":` array, ignoring brackets inside string values.
-fn extract_results_array(json: &str) -> Option<&str> {
+pub(crate) fn extract_results_array(json: &str) -> Option<&str> {
     let key = "\"results\":";
     let start = json.find(key)? + key.len();
     let rest = &json[start..];
@@ -406,7 +406,7 @@ fn extract_results_array(json: &str) -> Option<&str> {
 /// Splits a JSON array's inner content (as returned by
 /// `extract_results_array`) into its top-level `{...}` object substrings,
 /// respecting nested braces and braces inside strings.
-fn split_json_objects(array_body: &str) -> Vec<&str> {
+pub(crate) fn split_json_objects(array_body: &str) -> Vec<&str> {
     let bytes = array_body.as_bytes();
     let mut objs = Vec::new();
     let mut depth = 0i32;
@@ -466,7 +466,7 @@ fn extract_json_raw_field(json: &str, field: &str) -> Option<String> {
 
 /// Extracts a `"Field":"value"` string from a flat JSON blob without a
 /// JSON dependency. Honors `\"`/`\\` escapes. `null` is treated as absent.
-fn extract_json_string_field(json: &str, field: &str) -> Option<String> {
+pub(crate) fn extract_json_string_field(json: &str, field: &str) -> Option<String> {
     let needle = format!("\"{}\":", field);
     let start = json.find(&needle)? + needle.len();
     let tail = json[start..].trim_start();

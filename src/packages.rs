@@ -1589,14 +1589,63 @@ fn abs_srcinfo(pkg: &str) -> Option<String> {
     {
         return hit.clone();
     }
-    let url = format!("{}/{}/raw/HEAD/.SRCINFO", ABS_GITLAB_BASE, pkg);
-    let text = crate::http::get(&url, 5);
+    // GitLab answers a nonexistent repo with a 200 HTML error page
+    // (Anubis interstitial) -- only a real .SRCINFO counts as a hit.
+    let mut text = crate::http::get(&abs_srcinfo_url(pkg), 5).filter(|t| looks_like_srcinfo(t));
+    if text.is_none() {
+        // Split-package output names (ggml-cuda of base ggml) have no
+        // repo of their own: the .SRCINFO lives in the pkgbase repo.
+        if let Some(base) = abs_pkgbase(pkg)
+            && base != pkg
+        {
+            text = crate::http::get(&abs_srcinfo_url(&base), 5);
+        }
+    }
     if let Ok(mut g) = ABS_SRCINFO.lock() {
         g.get_or_insert_with(HashMap::new)
             .insert(pkg.to_string(), text.clone());
     }
     text
 }
+
+fn abs_srcinfo_url(name: &str) -> String {
+    format!("{}/{}/raw/HEAD/.SRCINFO", ABS_GITLAB_BASE, name)
+}
+
+/// Real .SRCINFO files assign `pkgver = ...`; the GitLab 200 HTML error
+/// page never does (nothing at line start).
+fn looks_like_srcinfo(text: &str) -> bool {
+    text.lines().any(|l| l.trim_start().starts_with("pkgver ="))
+}
+
+/// pkgname -> pkgbase for official packages, via the archlinux.org
+/// search JSON API (no serde: the aur.rs hand parser reads `results`).
+/// Split packages and renamed-from names resolve here; a pkgbase that
+/// equals its own name needs no lookup but is cached all the same.
+pub(crate) fn abs_pkgbase(pkg: &str) -> Option<String> {
+    if let Ok(g) = ABS_PKGBASE.lock()
+        && let Some(hit) = g.as_ref().and_then(|m| m.get(pkg))
+    {
+        return hit.clone();
+    }
+    let base = crate::http::get(
+        &format!("https://archlinux.org/packages/search/json/?name={}", pkg),
+        5,
+    )
+    .and_then(|body| {
+        let results = crate::aur::extract_results_array(&body)?;
+        let first = crate::aur::split_json_objects(results).into_iter().next()?;
+        crate::aur::extract_json_string_field(first, "pkgbase")
+    });
+    if let Ok(mut g) = ABS_PKGBASE.lock() {
+        g.get_or_insert_with(HashMap::new)
+            .insert(pkg.to_string(), base.clone());
+    }
+    base
+}
+
+static ABS_PKGBASE: std::sync::Mutex<Option<HashMap<String, Option<String>>>> =
+    std::sync::Mutex::new(None);
 
 /// What the `pkgname` sections of a .SRCINFO bring: `provides` and
 /// `conflicts` (also the `_<arch>` ones for this machine). The pkgbase
@@ -4743,7 +4792,11 @@ fn abs_build_one(
     let stage_atom = format_atom(info);
     crate::progress::line(crate::progress::Stage::Emerging, stage_n, &stage_atom);
 
-    let pkg_dir = build_base.join(&info.name);
+    // Split packages: clone the pkgbase repo (ggml), install the
+    // requested split output (ggml-cuda). Same-name packages resolve to
+    // themselves, so nothing changes for the common case.
+    let pkgbase = abs_pkgbase(&info.name).unwrap_or_else(|| info.name.clone());
+    let pkg_dir = build_base.join(&pkgbase);
     if !pkg_dir.starts_with(build_base) {
         eprintln!(">>> Error: suspicious path for '{}' - skipping", info.name);
         crate::progress::abort_one();
@@ -4756,6 +4809,7 @@ fn abs_build_one(
     // wipe a broken tree and clone fresh via pkgctl.
     let checkout_ok = if pkg_dir.join(".git").is_dir() && pkg_dir.join("PKGBUILD").is_file() {
         let pull = Command::new("/usr/bin/git")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .args(["pull", "--ff-only", "--quiet"])
             .current_dir(&pkg_dir)
             .stdout(std::process::Stdio::null())
@@ -4781,7 +4835,8 @@ fn abs_build_one(
     } else {
         let mut clone = Command::new(PKGCTL_BIN);
         clone
-            .args(["repo", "clone", "--protocol=https", &info.name])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["repo", "clone", "--protocol=https", &pkgbase])
             .current_dir(build_base);
         if !crate::runtime::get().debug {
             clone
